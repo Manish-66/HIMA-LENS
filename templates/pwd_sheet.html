@@ -1604,11 +1604,6 @@
               <span class="stamp-lbl">OFFICIAL DOCKET</span>
               <span class="stamp-code">{{ telem.report_reference or 'IITM-CR-6A9B327E' }}</span>
               <span class="stamp-stat">{% if assessment.validation_status in ('DETERMINISTIC_HEURISTIC_ACTIVE', 'VISION_SERVICE_TIMEOUT') %}HEURISTIC{% elif assessment.validation_status in ('INVALID_NON_TERRAIN_IMAGE', 'NON_LANDSLIDE_STABLE_TERRAIN', 'INCONSISTENT_MULTI_SITE_IMAGES') %}DISQUALIFIED{% else %}AI &bull; VERIFIED{% endif %}</span>
-              {% if assessment.accuracy_metric %}
-              <span class="stamp-acc {{ 'acc-zero' if (is_disqualified or assessment.accuracy_metric.accuracy_pct == 0) else ('acc-high' if assessment.accuracy_metric.accuracy_pct >= 90 else 'acc-mid') }}" title="{{ assessment.accuracy_metric.explanation }}">
-                {{ assessment.accuracy_metric.reliability_pct | default(assessment.accuracy_metric.accuracy_pct) }}% RELIABILITY
-              </span>
-              {% endif %}
             </div>
           </div>
         </div>
@@ -1624,9 +1619,6 @@
       <div style="background: #fef2f2; border: 1px solid #fecaca; border-left: 3px solid #dc2626; padding: 2.5px 6px; font-size: 7.5px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center; color: #991b1b;">
         <span><strong>OPTICAL AUDIT DISQUALIFICATION:</strong> Computer vision confirmed non-landslide media: <em>{{ assessment.detected_content or 'Non-geological scene' }}</em>. Civil remediation suspended.</span>
         <div style="display: flex; gap: 4px; align-items: center;">
-          {% if assessment.accuracy_metric %}
-          <span style="background: #991b1b; color: #ffffff; padding: 1px 6px; border-radius: 2px; font-weight: 800; font-size: 7px; white-space: nowrap;" title="{{ assessment.accuracy_metric.explanation }}">{{ assessment.accuracy_metric.reliability_pct | default(assessment.accuracy_metric.accuracy_pct) }}% RELIABILITY &bull; DISQUALIFIED</span>
-          {% endif %}
           <span style="background: #dc2626; color: #ffffff; padding: 1px 5px; border-radius: 2px; font-weight: 800; font-size: 6.8px; white-space: nowrap;">REJECTED</span>
         </div>
       </div>
@@ -1634,9 +1626,6 @@
       <div style="background: #fffbeb; border: 1px solid #fef3c7; border-left: 3px solid #d97706; padding: 2.5px 6px; font-size: 7.5px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center; color: #92400e;">
         <span><strong>DEVELOPMENT NOTICE &bull; AI VISION OFFLINE:</strong> {{ assessment.diagnostic_notice or 'Multimodal AI vision timed out. Dimensions are derived via Deterministic Kinematic Engine & GSI Bhukosh lithology.' }}</span>
         <div style="display: flex; gap: 4px; align-items: center;">
-          {% if assessment.accuracy_metric %}
-          <span style="background: #047857; color: #ffffff; padding: 1px 6px; border-radius: 2px; font-weight: 800; font-size: 7px; white-space: nowrap;" title="{{ assessment.accuracy_metric.explanation }}">{{ assessment.accuracy_metric.reliability_pct | default(assessment.accuracy_metric.accuracy_pct) }}% RELIABILITY ({{ assessment.accuracy_metric.confidence_grade }})</span>
-          {% endif %}
           <span style="background: #d97706; color: #ffffff; padding: 1px 5px; border-radius: 2px; font-weight: 800; font-size: 6.8px; white-space: nowrap;">DETERMINISTIC HEURISTIC</span>
         </div>
       </div>
@@ -1644,9 +1633,6 @@
       <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-left: 3px solid #16a34a; padding: 2.5px 6px; font-size: 7.5px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center; color: #166534;">
         <span><strong>AI PHOTOGRAMMETRIC AUDIT:</strong> Ground-truth terrain failure verified via {{ assessment.source or 'Multimodal AI Vision' }} &bull; Live optical scaling calibrated to field evidence plate.</span>
         <div style="display: flex; gap: 4px; align-items: center;">
-          {% if assessment.accuracy_metric %}
-          <span style="background: #047857; color: #ffffff; padding: 1px 6px; border-radius: 2px; font-weight: 800; font-size: 7px; white-space: nowrap;" title="{{ assessment.accuracy_metric.explanation }}">{{ assessment.accuracy_metric.reliability_pct | default(assessment.accuracy_metric.accuracy_pct) }}% RELIABILITY ({{ assessment.accuracy_metric.confidence_grade }})</span>
-          {% endif %}
           <span style="background: #16a34a; color: #ffffff; padding: 1px 5px; border-radius: 2px; font-weight: 800; font-size: 6.8px; white-space: nowrap;">VISION VERIFIED</span>
         </div>
       </div>
@@ -2172,17 +2158,11 @@
             <div class="master-standards">Statutory Geotechnical Assessment &bull; IRC:SP:48 Drainage &bull; IS:14458 Stabilization &bull; IRC:SP:55 Traffic Management</div>
           </div>
           <div class="master-badge-col" style="flex: 0 0 auto;">
-            {% if assessment.accuracy_metric %}
             <div class="report-stamp" style="align-items: center;">
-              <span class="stamp-lbl">DATA RELIABILITY</span>
-              <span class="stamp-code" style="font-size: 8px; color: {{ '#b91c1c' if is_disqualified else '#047857' }};">
-                {{ assessment.accuracy_metric.reliability_pct | default(assessment.accuracy_metric.accuracy_pct) }}%
-              </span>
-              <span class="stamp-stat" style="color: {{ '#991b1b' if is_disqualified else '#059669' }};">
-                {{ assessment.accuracy_metric.confidence_grade }}
-              </span>
+              <span class="stamp-lbl">OFFICIAL DOCKET</span>
+              <span class="stamp-code">{{ telem.report_reference or 'IITM-CR-6A9B327E' }}</span>
+              <span class="stamp-stat">PAGE 2 OF 3</span>
             </div>
-            {% endif %}
           </div>
         </div>
       </div>
@@ -2298,6 +2278,9 @@
               {% set p = photo_list[0] %}
               <div class="gallery-cell hero-cell" style="width: 100%; height: 100%; position: relative; overflow: hidden;">
                 <span class="gallery-badge" style="position: absolute; top: 6px; left: 6px; z-index: 10; background: rgba(9, 47, 37, 0.92); color: #2dd4bf; border: 1px solid rgba(45, 212, 191, 0.5); font-size: 6.8px; font-weight: 800; padding: 1.5px 6px; border-radius: 2px;">1. PRIMARY FIELD EVIDENCE PLATE</span>
+                {% if p_count > 1 %}
+                <span class="gallery-badge-multi" style="position: absolute; bottom: 6px; right: 6px; z-index: 10; background: rgba(9, 47, 37, 0.92); color: #a7f3d0; border: 1px solid rgba(45, 212, 191, 0.5); font-size: 6.8px; font-weight: 800; padding: 1.5px 6px; border-radius: 2px;">{{ p_count }} PERSPECTIVES &bull; SEE ANNEXURE A (PAGE 3)</span>
+                {% endif %}
                 <a href="{{ report.stamped_photo_url or (p.url if p.url is defined else p) }}" target="_blank" rel="noopener noreferrer" class="gallery-link" title="Click to view full uncompressed stamped photo" style="display: block; width: 100%; height: 100%;">
                   <img src="{{ report.stamped_photo_url or (p.url if p.url is defined else p) }}" alt="Site Evidence Plate" style="width: 100%; height: 100%; object-fit: cover; object-position: center; display: block;">
                 </a>

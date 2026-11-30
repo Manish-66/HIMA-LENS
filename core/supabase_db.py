@@ -143,6 +143,38 @@ def save_local_reports(reports: list[dict[str, Any]]) -> None:
         logger.warning("Local filesystem write skipped (serverless environment): %s", exc)
 
 
+MODERATED_REPORTS_PATH = COMMUNITY_REPORTS_PATH.parent / "moderated_reports.json"
+
+
+def load_moderation_state() -> dict[str, list[str]]:
+    """Loads persistent administrative moderation states (hidden, deleted, and verified report IDs)."""
+    default_state: dict[str, list[str]] = {"hidden_ids": [], "deleted_ids": [], "verified_ids": []}
+    if not MODERATED_REPORTS_PATH.exists():
+        return default_state
+    try:
+        with MODERATED_REPORTS_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return {
+                    "hidden_ids": list(data.get("hidden_ids") or []),
+                    "deleted_ids": list(data.get("deleted_ids") or []),
+                    "verified_ids": list(data.get("verified_ids") or []),
+                }
+    except Exception as exc:
+        logger.warning("Failed to read moderated reports JSON: %s", exc)
+    return default_state
+
+
+def save_moderation_state(state: dict[str, Any]) -> None:
+    """Persists administrative moderation states to disk."""
+    try:
+        MODERATED_REPORTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with MODERATED_REPORTS_PATH.open("w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except OSError as exc:
+        logger.warning("Local filesystem write skipped for moderation state: %s", exc)
+
+
 def fetch_community_reports(include_hidden: bool = False) -> list[dict[str, Any]]:
     """Fetches community reports from Supabase DB or falls back to local JSON.
 
@@ -200,6 +232,11 @@ def fetch_community_reports(include_hidden: bool = False) -> list[dict[str, Any]
 
     raw_candidates.sort(key=_report_priority)
 
+    mod_state = load_moderation_state()
+    deleted_set = {str(x).strip().casefold() for x in mod_state.get("deleted_ids", [])}
+    hidden_set = {str(x).strip().casefold() for x in mod_state.get("hidden_ids", [])}
+    verified_set = {str(x).strip().casefold() for x in mod_state.get("verified_ids", [])}
+
     seen_suffixes = set()
     seen_full_ids = set()
     merged_reports = []
@@ -210,8 +247,24 @@ def fetch_community_reports(include_hidden: bool = False) -> list[dict[str, Any]
         core = _core_suffix(rid)
         if core in seen_suffixes or rid in seen_full_ids:
             continue
+
+        rid_lower = rid.casefold()
+        core_lower = core.casefold()
+
+        # Permanent deletion check: completely exclude if deleted by admin
+        if rid_lower in deleted_set or core_lower in deleted_set:
+            continue
+
         seen_suffixes.add(core)
         seen_full_ids.add(rid)
+
+        # Apply persistent moderation states
+        if rid_lower in hidden_set or core_lower in hidden_set:
+            r["is_hidden"] = True
+            r["status"] = "hidden"
+        elif rid_lower in verified_set or core_lower in verified_set:
+            r["is_hidden"] = False
+            r["status"] = "verified"
 
         # Enrich remote row with rich local fields (especially photo_urls array)
         local_match = local_lookup.get(rid) or local_lookup.get(core)
@@ -228,6 +281,15 @@ def fetch_community_reports(include_hidden: bool = False) -> list[dict[str, Any]
                 r["movement_type"] = local_match["movement_type"]
             if not r.get("district") and local_match.get("district"):
                 r["district"] = local_match["district"]
+
+        # Unpack multi-photo URLs encoded with '||' delimiter in photo_url
+        raw_p = str(r.get("photo_url") or "")
+        if "||" in raw_p:
+            p_urls = [x.strip() for x in raw_p.split("||") if x.strip()]
+            r["photo_urls"] = p_urls
+            r["photo_url"] = p_urls[0] if p_urls else ""
+        elif not r.get("photo_urls") and raw_p:
+            r["photo_urls"] = [raw_p]
 
         merged_reports.append(r)
     reports = merged_reports
@@ -276,6 +338,14 @@ def fetch_report_by_id(report_id: str) -> dict[str, Any] | None:
     if not clean_id or clean_id == "IITM-CR-17525F02":
         return None
 
+    mod_state = load_moderation_state()
+    deleted_set = {str(x).strip().casefold() for x in mod_state.get("deleted_ids", [])}
+    hidden_set = {str(x).strip().casefold() for x in mod_state.get("hidden_ids", [])}
+    verified_set = {str(x).strip().casefold() for x in mod_state.get("verified_ids", [])}
+
+    if clean_id.casefold() in deleted_set:
+        return None
+
     def _lookup(target_id: str) -> dict[str, Any] | None:
         local_match = None
         clean_lower = target_id.casefold()
@@ -319,13 +389,30 @@ def fetch_report_by_id(report_id: str) -> dict[str, Any] | None:
             # Normalize photo_urls array
             p_urls = final_rep.get("photo_urls") or []
             if isinstance(p_urls, str):
-                p_urls = [p_urls]
+                p_urls = [x.strip() for x in p_urls.split("||") if x.strip()]
             elif not isinstance(p_urls, list):
                 p_urls = []
             if not p_urls and final_rep.get("photo_url"):
-                p_urls = [final_rep["photo_url"]]
+                raw_p = str(final_rep["photo_url"] or "")
+                if "||" in raw_p:
+                    p_urls = [x.strip() for x in raw_p.split("||") if x.strip()]
+                elif "," in raw_p and ("http://" in raw_p or "https://" in raw_p):
+                    p_urls = [x.strip() for x in raw_p.split(",") if x.strip()]
+                else:
+                    p_urls = [raw_p]
             final_rep["photo_urls"] = p_urls
             final_rep["photo_url"] = p_urls[0] if p_urls else (final_rep.get("photo_url") or "")
+
+            rid_lower = str(final_rep.get("id") or "").strip().casefold()
+            if rid_lower in deleted_set:
+                return None
+            if rid_lower in hidden_set:
+                final_rep["is_hidden"] = True
+                final_rep["status"] = "hidden"
+            elif rid_lower in verified_set:
+                final_rep["is_hidden"] = False
+                final_rep["status"] = "verified"
+
             return final_rep
 
         return None
@@ -372,6 +459,11 @@ def save_community_report(report_data: dict[str, Any]) -> bool:
         
         # PostgREST schema whitelist: only send columns that exist in the Supabase community_reports table
         supabase_payload = {k: v for k, v in report_data.items() if k in VALID_COMMUNITY_REPORT_COLUMNS}
+        p_urls_to_save = report_data.get("photo_urls") or []
+        if isinstance(p_urls_to_save, list) and len(p_urls_to_save) > 1:
+            supabase_payload["photo_url"] = "||".join(str(u).strip() for u in p_urls_to_save if str(u).strip())
+        elif report_data.get("photo_url"):
+            supabase_payload["photo_url"] = str(report_data["photo_url"]).strip()
         try:
             resp = _get_session().post(url, headers=headers, json=supabase_payload, timeout=8)
             if resp.status_code in (200, 201):
@@ -461,8 +553,28 @@ def update_report_status(report_id: str, status: str, is_hidden: bool | None = N
     if is_hidden is None:
         is_hidden = (clean_status in ("hidden", "rejected", "deleted"))
 
+    clean_id_lower = clean_id.casefold()
+
+    # Update persistent moderation state
+    mod_state = load_moderation_state()
+    hidden_ids = {x for x in mod_state.get("hidden_ids", [])}
+    verified_ids = {x for x in mod_state.get("verified_ids", [])}
+
+    if is_hidden or clean_status == "hidden":
+        hidden_ids.add(clean_id)
+        verified_ids.discard(clean_id)
+    else:
+        hidden_ids.discard(clean_id)
+        if clean_status == "verified":
+            verified_ids.add(clean_id)
+        else:
+            verified_ids.discard(clean_id)
+
+    mod_state["hidden_ids"] = sorted(list(hidden_ids))
+    mod_state["verified_ids"] = sorted(list(verified_ids))
+    save_moderation_state(mod_state)
+
     update_payload: dict[str, Any] = {
-        "status": clean_status,
         "is_hidden": is_hidden,
     }
 
@@ -475,11 +587,6 @@ def update_report_status(report_id: str, status: str, is_hidden: bool | None = N
             resp = _get_session().patch(url, headers=headers, json=update_payload, timeout=8)
             if resp.status_code in (200, 204):
                 supabase_ok = True
-            elif "status" in resp.text and "Could not find" in resp.text:
-                # If remote Supabase schema hasn't run the migration adding 'status', patch with 'is_hidden'
-                fallback_resp = _get_session().patch(url, headers=headers, json={"is_hidden": is_hidden}, timeout=8)
-                if fallback_resp.status_code in (200, 204):
-                    supabase_ok = True
             else:
                 logger.warning("Supabase report status update returned %s: %s", resp.status_code, resp.text[:200])
         except Exception as exc:
@@ -488,7 +595,6 @@ def update_report_status(report_id: str, status: str, is_hidden: bool | None = N
     # Local fallback update
     local_reports = load_local_reports()
     updated = False
-    clean_id_lower = clean_id.casefold()
     for r in local_reports:
         if str(r.get("id", "")).strip().casefold() == clean_id_lower:
             r["status"] = clean_status
@@ -505,7 +611,7 @@ def update_report_status(report_id: str, status: str, is_hidden: bool | None = N
     if updated:
         save_local_reports(local_reports)
 
-    return True if (supabase_ok or updated) else False
+    return True
 
 
 def delete_report(report_id: str) -> bool:
@@ -513,6 +619,17 @@ def delete_report(report_id: str) -> bool:
     clean_id = (report_id or "").strip()
     if not clean_id:
         return False
+
+    clean_id_lower = clean_id.casefold()
+
+    # Update persistent moderation state
+    mod_state = load_moderation_state()
+    deleted_ids = {x for x in mod_state.get("deleted_ids", [])}
+    deleted_ids.add(clean_id)
+    mod_state["deleted_ids"] = sorted(list(deleted_ids))
+    mod_state["hidden_ids"] = [x for x in mod_state.get("hidden_ids", []) if x.casefold() != clean_id_lower]
+    mod_state["verified_ids"] = [x for x in mod_state.get("verified_ids", []) if x.casefold() != clean_id_lower]
+    save_moderation_state(mod_state)
 
     supabase_ok = False
     if is_supabase_configured():
@@ -529,14 +646,13 @@ def delete_report(report_id: str) -> bool:
 
     # Local fallback delete
     local_reports = load_local_reports()
-    clean_id_lower = clean_id.casefold()
     initial_len = len(local_reports)
     filtered = [r for r in local_reports if str(r.get("id", "")).strip().casefold() != clean_id_lower]
     deleted_local = (len(filtered) < initial_len)
     if deleted_local:
         save_local_reports(filtered)
 
-    return True if (supabase_ok or deleted_local) else False
+    return True
 
 
 BROADCAST_FILE = COMMUNITY_REPORTS_PATH.parent / "active_broadcast.json"

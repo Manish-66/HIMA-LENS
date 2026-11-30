@@ -774,12 +774,6 @@ document.addEventListener("DOMContentLoaded", function () {
                         <div class="recent-card-meta">
                             <span class="recent-district-badge">${escapeHtml(p.district || "Himachal Pradesh")}</span>
                             <div style="display: flex; gap: 4px; align-items: center;">
-                                ${(() => {
-                                    const acc = p.accuracy_metric;
-                                    if (!acc) return '';
-                                    const cls = acc.is_disqualified ? 'disq' : (acc.accuracy_pct >= 90 ? 'high' : 'mid');
-                                    return `<span class="recent-accuracy-badge ${cls}" title="${escapeHtml(acc.explanation || '')}">${acc.reliability_pct || acc.accuracy_pct}% REL</span>`;
-                                })()}
                                 <span class="recent-severity-badge ${severityClass}">${escapeHtml(p.severity || "Moderate")}</span>
                             </div>
                         </div>
@@ -844,35 +838,6 @@ document.addEventListener("DOMContentLoaded", function () {
         const detailCoords = document.getElementById("detail-coords");
         if (detailCoords) detailCoords.textContent = `${coords[1].toFixed(5)}° N, ${coords[0].toFixed(5)}° E`;
 
-        const accBox = document.getElementById("detail-accuracy-box");
-        const accScore = document.getElementById("detail-accuracy-score");
-        const accBreakdown = document.getElementById("detail-accuracy-breakdown");
-        const acc = p.accuracy_metric;
-
-        if (acc && accBox && accScore && accBreakdown) {
-            accScore.textContent = `${acc.reliability_pct || acc.accuracy_pct}% ${acc.confidence_grade || ""}`.trim();
-            accBreakdown.textContent = acc.explanation || acc.status_label || "";
-            if (acc.is_disqualified || acc.accuracy_pct === 0) {
-                accBox.classList.add("disqualified");
-            } else {
-                accBox.classList.remove("disqualified");
-            }
-            accBox.style.display = "flex";
-        } else if (accBox) {
-            const hasPhoto = Boolean(p.photo_url || (p.photo_urls && p.photo_urls.length > 0));
-            const isHp = coords[1] >= 30.36 && coords[1] <= 33.20 && coords[0] >= 75.78 && coords[0] <= 79.07;
-            let estPct = 0;
-            if (hasPhoto) estPct += 15;
-            if (isHp) estPct += 10;
-            estPct += 5; // GPS
-            estPct += 35; // Bhukosh
-            estPct += 30; // Kinematic
-            if (accScore) accScore.textContent = `${estPct}% HIGH`;
-            if (accBreakdown) accBreakdown.textContent = `Empirical concordance evaluated at ${estPct}% across Optical Telemetry, GSI Bhukosh, and Kinematic Equilibrium.`;
-            accBox.classList.remove("disqualified");
-            accBox.style.display = "flex";
-        }
-
         const detailDescription = document.getElementById("detail-description");
         if (detailDescription) detailDescription.textContent = p.description || "No additional field notes provided.";
 
@@ -907,6 +872,42 @@ document.addEventListener("DOMContentLoaded", function () {
             photoImg.src = stampedUrl;
             if (photoLink) photoLink.href = stampedUrl;
             mediaWrap.style.display = "block";
+
+            // Render multi-photo thumbnails if 2+ photos exist
+            const galleryRow = document.getElementById("detail-photo-gallery-row");
+            if (galleryRow) {
+                galleryRow.innerHTML = "";
+                const allPhotos = (p.photo_urls && Array.isArray(p.photo_urls) && p.photo_urls.length > 0) ? p.photo_urls : (p.photo_url ? [p.photo_url] : []);
+                if (allPhotos.length > 1) {
+                    galleryRow.style.display = "flex";
+                    allPhotos.forEach((url, idx) => {
+                        const thumbBtn = document.createElement("button");
+                        thumbBtn.type = "button";
+                        thumbBtn.className = "detail-thumb-btn" + (idx === 0 ? " active" : "");
+                        thumbBtn.style.cssText = "border: 2px solid " + (idx === 0 ? "#10b981" : "rgba(255,255,255,0.22)") + "; border-radius: 4px; overflow: hidden; padding: 0; width: 62px; height: 46px; cursor: pointer; flex-shrink: 0; background: #0b1a15; transition: border-color 0.2s;";
+                        thumbBtn.title = `Perspective ${idx + 1} of ${allPhotos.length}`;
+
+                        const thumbImg = document.createElement("img");
+                        const thumbStampedUrl = p.id ? `/api/reports/${p.id}/stamped-photo/${idx}` : url;
+                        thumbImg.src = thumbStampedUrl;
+                        thumbImg.onerror = () => { thumbImg.onerror = null; thumbImg.src = url; };
+                        thumbImg.alt = `Thumb ${idx + 1}`;
+                        thumbImg.style.cssText = "width: 100%; height: 100%; object-fit: cover; display: block;";
+
+                        thumbBtn.appendChild(thumbImg);
+                        thumbBtn.onclick = () => {
+                            galleryRow.querySelectorAll(".detail-thumb-btn").forEach((btn, bIdx) => {
+                                btn.style.borderColor = (bIdx === idx) ? "#10b981" : "rgba(255,255,255,0.22)";
+                            });
+                            photoImg.src = thumbStampedUrl;
+                            if (photoLink) photoLink.href = thumbStampedUrl;
+                        };
+                        galleryRow.appendChild(thumbBtn);
+                    });
+                } else {
+                    galleryRow.style.display = "none";
+                }
+            }
 
             // Prepare watermark overlay data (used if fallback triggers)
             const wmCoords = document.getElementById("detail-wm-coords");

@@ -625,6 +625,20 @@ HIMA-LENS | Administrative Command Console
           <button type="button" class="triage-pill-btn" onclick="filterByStatus('verified', this);">Verified</button>
           <button type="button" class="triage-pill-btn" onclick="filterByStatus('hidden', this);">Hidden / Spam</button>
         </div>
+
+        <!-- Quick Batch Moderation Bar -->
+        <div class="batch-management-bar" id="batch-bar" style="margin-top: 14px; padding: 10px 14px; background: rgba(15, 23, 42, 0.04); border: 1px solid var(--line); border-radius: 6px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <input type="checkbox" id="select-all-cbs" onchange="toggleSelectAllReports(this);" style="cursor: pointer; width: 16px; height: 16px; accent-color: #047857;">
+            <label for="select-all-cbs" style="font-size: 12.5px; font-weight: 700; color: var(--ink); cursor: pointer;">Select All Visible</label>
+            <span id="batch-count-badge" style="font-size: 11px; color: var(--ink-muted); margin-left: 4px;">(0 selected)</span>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn-admin btn-admin-hide" id="btn-batch-hide" onclick="runBatchAction('hide');" disabled style="opacity: 0.5; font-size: 12px; padding: 5px 12px;">Hide Selected</button>
+            <button type="button" class="btn-admin btn-admin-verify" id="btn-batch-unhide" onclick="runBatchAction('unhide');" disabled style="opacity: 0.5; font-size: 12px; padding: 5px 12px;">Unhide Selected</button>
+            <button type="button" class="btn-admin btn-admin-delete" id="btn-batch-delete" onclick="runBatchAction('delete');" disabled style="opacity: 0.5; font-size: 12px; padding: 5px 12px; background: rgba(239,68,68,0.12); color: #dc2626; border-color: rgba(239,68,68,0.3);">🗑 Delete Selected</button>
+          </div>
+        </div>
       </div>
 
       <!-- Actionable Report Table -->
@@ -632,7 +646,8 @@ HIMA-LENS | Administrative Command Console
         <table class="admin-table" role="table">
           <thead>
             <tr role="row">
-              <th scope="col">Evidence</th>
+              <th scope="col" style="width: 36px; text-align: center;"></th>
+              <th scope="col">Evidence &bull; Photos</th>
               <th scope="col">Incident ID</th>
               <th scope="col">District &amp; Location</th>
               <th scope="col">Movement &amp; Severity</th>
@@ -646,15 +661,32 @@ HIMA-LENS | Administrative Command Console
             {% for rep in reports %}
             <tr role="row" id="row-{{ rep.id }}" class="report-row {% if rep.is_hidden or rep.status == 'hidden' %}row-hidden{% endif %}" data-status="{{ rep.status or 'active' }}" data-hidden="{{ 'true' if rep.is_hidden else 'false' }}" data-search="{{ (rep.id ~ ' ' ~ rep.district ~ ' ' ~ rep.description ~ ' ' ~ rep.reporter_name)|lower }}">
               
-              <!-- Evidence Photo -->
+              <!-- Checkbox -->
+              <td style="text-align: center;">
+                <input type="checkbox" class="rep-select-cb" value="{{ rep.id }}" onchange="onReportCheckboxChange();" style="cursor: pointer; width: 15px; height: 15px; accent-color: #047857;">
+              </td>
+              
+              <!-- Evidence Photo & Count -->
               <td>
-                {% if rep.photo_url %}
-                <a href="{{ rep.photo_url }}" target="_blank" rel="noopener" title="Click to view full photo">
-                  <img src="{{ rep.photo_url }}" alt="Evidence" class="report-thumb" loading="lazy">
-                </a>
-                {% else %}
-                <div class="report-thumb-placeholder">NO PIC</div>
-                {% endif %}
+                {% set p_urls = rep.photo_urls if (rep.photo_urls is defined and rep.photo_urls) else ([rep.photo_url] if rep.photo_url else []) %}
+                {% set p_count = p_urls|length %}
+                <div style="position: relative; display: inline-block;">
+                  {% if rep.photo_url %}
+                  <a href="{{ rep.photo_url }}" target="_blank" rel="noopener" title="View primary evidence photo ({{ p_count }} photo{% if p_count != 1 %}s{% endif %} uploaded)">
+                    <img src="{{ rep.photo_url }}" alt="Evidence" class="report-thumb" loading="lazy">
+                  </a>
+                  {% if p_count > 1 %}
+                  <span style="position: absolute; bottom: 2px; right: 2px; background: rgba(9, 47, 37, 0.95); color: #2dd4bf; border: 1px solid rgba(45, 212, 191, 0.6); font-size: 8px; font-weight: 800; padding: 0px 4px; border-radius: 3px; font-family: var(--font-mono, monospace); pointer-events: none;" title="{{ p_count }} perspectives attached">
+                    {{ p_count }}P
+                  </span>
+                  {% endif %}
+                  {% else %}
+                  <div class="report-thumb-placeholder">NO PIC</div>
+                  {% endif %}
+                </div>
+                <div style="font-size: 10.5px; font-weight: 700; color: {% if p_count >= 4 %}#047857{% elif p_count > 1 %}#0d9488{% elif p_count == 1 %}var(--ink-muted){% else %}#94a3b8{% endif %}; margin-top: 3px; white-space: nowrap;">
+                  {% if p_count == 0 %}0 photos{% elif p_count == 1 %}1 photo{% else %}{{ p_count }} photos{% endif %}
+                </div>
               </td>
 
               <!-- Incident ID -->
@@ -720,11 +752,11 @@ HIMA-LENS | Administrative Command Console
 
                   <!-- Hide Button -->
                   {% if rep.is_hidden or rep.status == 'hidden' %}
-                  <button type="button" class="btn-admin btn-admin-hide" onclick="setReportStatus('{{ rep.id }}', 'active', false);" title="Restore report to public view">
+                  <button type="button" class="btn-admin btn-admin-hide" id="hide-btn-{{ rep.id }}" onclick="setReportStatus('{{ rep.id }}', 'active', false);" title="Restore report to public view" style="color: #047857; font-weight: 700;">
                     Unhide
                   </button>
                   {% else %}
-                  <button type="button" class="btn-admin btn-admin-hide" onclick="setReportStatus('{{ rep.id }}', 'hidden', true);" title="Hide report from public view">
+                  <button type="button" class="btn-admin btn-admin-hide" id="hide-btn-{{ rep.id }}" onclick="setReportStatus('{{ rep.id }}', 'hidden', true);" title="Hide report from public view">
                     Hide
                   </button>
                   {% endif %}
@@ -749,7 +781,7 @@ HIMA-LENS | Administrative Command Console
             </tr>
             {% else %}
             <tr>
-              <td colspan="8" style="text-align: center; color: var(--ink-muted); padding: 32px;">No community reports registered in database.</td>
+              <td colspan="9" style="text-align: center; color: var(--ink-muted); padding: 32px;">No community reports registered in database.</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -1309,6 +1341,23 @@ HIMA-LENS | Administrative Command Console
           }
         }
 
+        const hideBtn = document.getElementById(`hide-btn-${reportId}`);
+        if (hideBtn) {
+          if (isHidden || newStatus === "hidden") {
+            hideBtn.textContent = "Unhide";
+            hideBtn.title = "Restore report to public view";
+            hideBtn.setAttribute("onclick", `setReportStatus('${reportId}', 'active', false);`);
+            hideBtn.style.color = "#047857";
+            hideBtn.style.fontWeight = "700";
+          } else {
+            hideBtn.textContent = "Hide";
+            hideBtn.title = "Hide report from public view";
+            hideBtn.setAttribute("onclick", `setReportStatus('${reportId}', 'hidden', true);`);
+            hideBtn.style.color = "";
+            hideBtn.style.fontWeight = "normal";
+          }
+        }
+
         showToast(`Report ${reportId} marked as ${newStatus}.`);
       } else {
         showToast(data.message || "Failed to update status", true);
@@ -1344,6 +1393,106 @@ HIMA-LENS | Administrative Command Console
       }
     } catch (err) {
       showToast("Network error deleting report", true);
+    }
+  }
+
+  // 2b. Batch Report Operations (Hide / Unhide / Delete Multiple)
+  function getSelectedReportIds() {
+    const cbs = document.querySelectorAll(".rep-select-cb:checked");
+    return Array.from(cbs).map(cb => cb.value);
+  }
+
+  function onReportCheckboxChange() {
+    const selected = getSelectedReportIds();
+    const countBadge = document.getElementById("batch-count-badge");
+    const btnHide = document.getElementById("btn-batch-hide");
+    const btnUnhide = document.getElementById("btn-batch-unhide");
+    const btnDelete = document.getElementById("btn-batch-delete");
+
+    if (countBadge) countBadge.textContent = `(${selected.length} selected)`;
+
+    const hasSelection = selected.length > 0;
+    [btnHide, btnUnhide, btnDelete].forEach(btn => {
+      if (btn) {
+        btn.disabled = !hasSelection;
+        btn.style.opacity = hasSelection ? "1" : "0.5";
+      }
+    });
+  }
+
+  function toggleSelectAllReports(masterCb) {
+    const rows = document.querySelectorAll("#triage-table-body .report-row");
+    rows.forEach(row => {
+      if (row.style.display !== "none") {
+        const cb = row.querySelector(".rep-select-cb");
+        if (cb) cb.checked = masterCb.checked;
+      }
+    });
+    onReportCheckboxChange();
+  }
+
+  async function runBatchAction(action) {
+    const selectedIds = getSelectedReportIds();
+    if (selectedIds.length === 0) return;
+
+    if (action === "delete") {
+      if (!confirm(`Are you sure you want to permanently delete ${selectedIds.length} selected report(s)? This cannot be undone.`)) {
+        return;
+      }
+    }
+
+    try {
+      const resp = await fetch("/api/admin/reports/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: action, report_ids: selectedIds })
+      });
+      const data = await resp.json();
+      if (data.success) {
+        showToast(`Successfully executed '${action}' on ${data.count} report(s).`);
+        selectedIds.forEach(id => {
+          const row = document.getElementById(`row-${id}`);
+          if (row) {
+            if (action === "delete") {
+              row.style.transition = "all 0.3s ease";
+              row.style.opacity = "0";
+              row.style.transform = "translateX(20px)";
+              setTimeout(() => row.remove(), 300);
+            } else if (action === "hide") {
+              row.setAttribute("data-status", "hidden");
+              row.setAttribute("data-hidden", "true");
+              row.classList.add("row-hidden");
+              const badgeCell = document.getElementById(`status-badge-${id}`);
+              if (badgeCell) badgeCell.innerHTML = `<span class="badge-status badge-hidden">Hidden</span>`;
+              const hideBtn = document.getElementById(`hide-btn-${id}`);
+              if (hideBtn) {
+                hideBtn.textContent = "Unhide";
+                hideBtn.setAttribute("onclick", `setReportStatus('${id}', 'active', false);`);
+                hideBtn.style.color = "#047857";
+              }
+            } else if (action === "unhide") {
+              row.setAttribute("data-status", "active");
+              row.setAttribute("data-hidden", "false");
+              row.classList.remove("row-hidden");
+              const badgeCell = document.getElementById(`status-badge-${id}`);
+              if (badgeCell) badgeCell.innerHTML = `<span class="badge-status badge-pending">Pending Review</span>`;
+              const hideBtn = document.getElementById(`hide-btn-${id}`);
+              if (hideBtn) {
+                hideBtn.textContent = "Hide";
+                hideBtn.setAttribute("onclick", `setReportStatus('${id}', 'hidden', true);`);
+                hideBtn.style.color = "";
+              }
+            }
+          }
+        });
+        const masterCb = document.getElementById("select-all-cbs");
+        if (masterCb) masterCb.checked = false;
+        onReportCheckboxChange();
+      } else {
+        showToast(data.message || `Failed to execute batch ${action}`, true);
+      }
+    } catch (err) {
+      showToast("Network error executing batch action", true);
     }
   }
 

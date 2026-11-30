@@ -1796,6 +1796,39 @@ def admin_delete_report(report_id: str):
         return jsonify(success=True, deleted_id=report_id)
     return jsonify(success=False, error="DELETE_FAILED", message="Failed to delete report."), 500
 
+@app.post("/api/admin/reports/batch")
+def admin_batch_reports():
+    """Admin batch endpoint to hide, unhide, or delete multiple reports at once."""
+    data = request.get_json(silent=True) or request.form
+    action = str(data.get("action") or "").strip().lower()
+    report_ids = data.get("report_ids") or []
+    if isinstance(report_ids, str):
+        report_ids = [x.strip() for x in report_ids.split(",") if x.strip()]
+    if not report_ids:
+        return jsonify(success=False, error="NO_IDS", message="No report IDs provided."), 400
+
+    affected = []
+    if action == "delete":
+        for rid in report_ids:
+            if supabase_db.delete_report(rid):
+                affected.append(rid)
+    elif action == "hide":
+        for rid in report_ids:
+            if supabase_db.update_report_status(rid, "hidden", is_hidden=True):
+                affected.append(rid)
+    elif action == "unhide":
+        for rid in report_ids:
+            if supabase_db.update_report_status(rid, "active", is_hidden=False):
+                affected.append(rid)
+    elif action == "verify":
+        for rid in report_ids:
+            if supabase_db.update_report_status(rid, "verified", is_hidden=False):
+                affected.append(rid)
+    else:
+        return jsonify(success=False, error="INVALID_ACTION", message="Action must be delete, hide, unhide, or verify."), 400
+
+    return jsonify(success=True, action=action, count=len(affected), affected_ids=affected)
+
 @app.post("/api/admin/reports/<report_id>/trigger-ai")
 def admin_trigger_ai(report_id: str):
     """Admin endpoint to force-run Gemini AI geotechnical assessment and generate PWD/BOQ sheet."""
