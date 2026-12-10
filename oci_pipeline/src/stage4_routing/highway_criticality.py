@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 
 import geopandas as gpd
@@ -128,6 +129,7 @@ def run(ctx: PipelineContext, bundle: dict | None = None, force: bool = False) -
     else:
         with ProcessPoolExecutor(
             max_workers=min(ctx.max_workers, 24),
+            mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_worker,
             initargs=(edges_tuples, weights, g.vcount(), settle_nodes, hub_nodes, baseline_min),
         ) as pool:

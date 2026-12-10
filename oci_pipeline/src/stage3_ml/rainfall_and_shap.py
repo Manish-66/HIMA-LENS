@@ -2,52 +2,69 @@ from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import geopandas as gpd
 import joblib
 import numpy as np
 import pandas as pd
-import shap
+import xgboost as xgb
 
 from src.common.checkpoint import is_task_done, mark_task_done
 from src.common.config import PipelineContext
 
 logger = logging.getLogger("himalens.stage3.shap_matrix")
 
-_G_EXPLAINER = None
-_G_COLS: list[str] = []
 
+def _compute_native_treeshap_drivers(
+    bundle: dict,
+    X: np.ndarray,
+    cols: list[str],
+    n_threads: int,
+) -> list[str]:
+    """
+    Compute exact TreeSHAP values via XGBoost / LightGBM native multi-threaded C++
+    engines (pred_contribs=True / pred_contrib=True), avoiding Linux fork()+OpenMP deadlocks.
+    """
+    winner = bundle["winner"]
+    model = bundle["xgb_model"] if winner == "XGBoost" else bundle["lgb_model"]
 
-def _init_shap_worker(bundle_path: str) -> None:
-    global _G_EXPLAINER, _G_COLS
-    bundle = joblib.load(bundle_path)
-    model = bundle["xgb_model"] if bundle["winner"] == "XGBoost" else bundle["lgb_model"]
-    _G_EXPLAINER = shap.TreeExplainer(model)
-    _G_COLS = bundle["feature_cols"]
+    batch_size = 50000
+    top_drivers: list[str] = []
 
-
-def _explain_chunk(X_chunk: np.ndarray) -> list[str]:
-    vals = _G_EXPLAINER.shap_values(X_chunk)
-    if isinstance(vals, list):
-        vals = vals[-1]
-    vals = np.asarray(vals, dtype="float32")
-    out: list[str] = []
-    for row_i in range(len(X_chunk)):
-        sv = vals[row_i]
-        # Rank positive/absolute drivers so top physical contributors surface cleanly
-        top_idx = np.argsort(-np.abs(sv))[:3]
-        drivers = [
-            {
-                "feature": _G_COLS[j],
-                "value": round(float(X_chunk[row_i, j]), 3),
-                "impact": round(float(sv[j]), 4),
-            }
-            for j in top_idx
-        ]
-        out.append(json.dumps(drivers))
-    return out
+    if winner == "XGBoost":
+        booster = model.get_booster()
+        booster.set_param({"nthread": n_threads})
+        for i in range(0, len(X), batch_size):
+            X_blk = X[i : i + batch_size]
+            contribs = booster.predict(xgb.DMatrix(X_blk, feature_names=cols), pred_contribs=True)[:, :-1]
+            top_idx_mat = np.argsort(-np.abs(contribs), axis=1)[:, :3]
+            for r in range(len(X_blk)):
+                idxs = top_idx_mat[r]
+                top_drivers.append(json.dumps([
+                    {
+                        "feature": cols[j],
+                        "value": round(float(X_blk[r, j]), 3),
+                        "impact": round(float(contribs[r, j]), 4),
+                    }
+                    for j in idxs
+                ]))
+    else:
+        for i in range(0, len(X), batch_size):
+            X_blk = X[i : i + batch_size]
+            contribs = np.asarray(model.predict(X_blk, pred_contrib=True), dtype="float32")[:, :-1]
+            top_idx_mat = np.argsort(-np.abs(contribs), axis=1)[:, :3]
+            for r in range(len(X_blk)):
+                idxs = top_idx_mat[r]
+                top_drivers.append(json.dumps([
+                    {
+                        "feature": cols[j],
+                        "value": round(float(X_blk[r, j]), 3),
+                        "impact": round(float(contribs[r, j]), 4),
+                    }
+                    for j in idxs
+                ]))
+    return top_drivers
 
 
 def _compute_rainfall_risk(p_base: np.ndarray, qcrit: np.ndarray, slope_p90: np.ndarray, rain_mm: float) -> np.ndarray:
@@ -116,23 +133,8 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
 
     gdf["risk_tier"] = _assign_risk_tier(gdf["risk_rain_120mm"].to_numpy(), ctx.raw["ml"]["risk_tiers"])
 
-    logger.info("Running parallel TreeSHAP across %d H3 Res 9 hexagons (%d workers)...", len(X), ctx.max_workers)
-    chunk_size = max(1000, min(15000, len(X) // max(1, ctx.max_workers) + 1))
-    chunks = [X[i : i + chunk_size] for i in range(0, len(X), chunk_size)]
-
-    top_drivers: list[str] = []
-    if len(chunks) == 1 or ctx.max_workers <= 1:
-        _init_shap_worker(str(bundle_path))
-        for ch in chunks:
-            top_drivers.extend(_explain_chunk(ch))
-    else:
-        with ProcessPoolExecutor(
-            max_workers=min(ctx.max_workers, len(chunks)),
-            initializer=_init_shap_worker,
-            initargs=(str(bundle_path),),
-        ) as pool:
-            for res_list in pool.map(_explain_chunk, chunks):
-                top_drivers.extend(res_list)
+    logger.info("Running native C++ multi-threaded TreeSHAP across %d H3 Res 9 hexagons (%d threads)...", len(X), ctx.max_workers)
+    top_drivers = _compute_native_treeshap_drivers(bundle, X, cols, ctx.max_workers)
 
     gdf["top_drivers_json"] = top_drivers
     gdf.to_parquet(out_scored, index=False)
