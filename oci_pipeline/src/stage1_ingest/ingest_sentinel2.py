@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import warnings
 from pathlib import Path
 
@@ -21,7 +22,10 @@ import pystac_client
 import rasterio
 import stackstac
 import xarray as xr
+from pyproj import Transformer
 from rasterio.features import geometry_mask
+from shapely.geometry import box as shapely_box
+from shapely.geometry import shape as shapely_shape
 
 from src.common.checkpoint import is_task_done, mark_task_done, retry_with_backoff
 from src.common.config import PipelineContext
@@ -81,33 +85,35 @@ def _build_seasonal_composite(
             AWS_NO_SIGN_REQUEST="YES",
         )
     )
-    stack = stackstac.stack(
-        items,
+    # Probe grid metadata without touching raster pixels so block grids align identically
+    ref_stack = stackstac.stack(
+        items[:1],
         assets=S2_ASSETS,
         epsg=32643,
         resolution=res_m,
         bounds=bounds_utm,
-        chunksize=(-1, 1, 512, 512),
+        snap_bounds=True,
+        chunksize=(-1, 1, 1024, 1024),
         dtype="float32",
         fill_value=np.float32(np.nan),
         rescale=False,
         gdal_env=gdal_env,
     )
 
-    h = int(stack.sizes["y"])
-    w = int(stack.sizes["x"])
-    xmin, ymin, xmax, ymax = bounds_utm
+    h = int(ref_stack.sizes["y"])
+    w = int(ref_stack.sizes["x"])
+    x0_grid = float(ref_stack.x.values[0])
+    y0_grid = float(ref_stack.y.values[0])
+    xmin, ymin, xmax, ymax = x0_grid, y0_grid - h * res_m, x0_grid + w * res_m, y0_grid
     transform = rasterio.transform.from_bounds(xmin, ymin, xmax, ymax, w, h)
 
     # Mask outside HP polygon so empty bounding-box corners don't waste HTTP COG fetches
     aoi_inside = geometry_mask([aoi_utm_geom], out_shape=(h, w), transform=transform, invert=True, all_touched=True)
-
-    scl = stack.sel(band="scl")
-    valid_mask = xr.zeros_like(scl, dtype=bool)
-    for cls in VALID_SCL:
-        valid_mask = valid_mask | (scl == cls)
-
-    spectral = stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
+    utm_to_wgs = Transformer.from_crs(CRS_UTM43N, CRS_WGS84, always_xy=True)
+    item_geoms = [
+        (it, shapely_shape(it.geometry) if getattr(it, "geometry", None) else shapely_box(*it.bbox))
+        for it in items
+    ]
 
     profile = {
         "driver": "GTiff",
@@ -145,21 +151,61 @@ def _build_seasonal_composite(
                     dst.write(empty, window=win)
                     continue
 
-                sub = spectral.isel(y=slice(r0, r1), x=slice(c0, c1))
-                med_blk = sub.median(dim="time", skipna=True).astype("float32")
+                blk_xmin = x0_grid + c0 * res_m
+                blk_xmax = x0_grid + c1 * res_m
+                blk_ymax = y0_grid - r0 * res_m
+                blk_ymin = y0_grid - r1 * res_m
+                wgs_minx, wgs_miny, wgs_maxx, wgs_maxy = utm_to_wgs.transform_bounds(blk_xmin, blk_ymin, blk_xmax, blk_ymax)
+                blk_wgs_box = shapely_box(wgs_minx, wgs_miny, wgs_maxx, wgs_maxy).buffer(0.01)
+                blk_items = [it for it, geom in item_geoms if blk_wgs_box.intersects(geom)]
+
+                if not blk_items:
+                    empty = np.full((4, r1 - r0, c1 - c0), np.nan, dtype="float32")
+                    dst.write(empty, window=win)
+                    continue
+
+                t_blk = time.time()
+                blk_stack = stackstac.stack(
+                    blk_items,
+                    assets=S2_ASSETS,
+                    epsg=32643,
+                    resolution=res_m,
+                    bounds=(blk_xmin, blk_ymin, blk_xmax, blk_ymax),
+                    snap_bounds=False,
+                    chunksize=(-1, 1, 1024, 1024),
+                    dtype="float32",
+                    fill_value=np.float32(np.nan),
+                    rescale=False,
+                    gdal_env=gdal_env,
+                )
+                scl = blk_stack.sel(band="scl")
+                valid_mask = xr.zeros_like(scl, dtype=bool)
+                for cls in VALID_SCL:
+                    valid_mask = valid_mask | (scl == cls)
+
+                spectral = blk_stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
+                med_blk = spectral.median(dim="time", skipna=True).astype("float32")
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
                     arr = med_blk.compute().to_numpy()
-
-                if np.nanmax(arr) > 2.0:
-                    arr = arr / 10000.0
+                    if arr.shape != (4, r1 - r0, c1 - c0):
+                        arr = arr[:, : r1 - r0, : c1 - c0]
+                    if np.any(~np.isnan(arr)) and np.nanmax(arr) > 2.0:
+                        arr = arr / 10000.0
                 arr = np.clip(arr, 0.0, 1.0).astype("float32")
                 # Mask pixels outside HP polygon
                 arr[:, ~inside_blk] = np.nan
                 dst.write(arr, window=win)
 
                 valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
-                logger.info("  %s block %d/%d complete", out_tif.name, done_blocks, total_blocks)
+                logger.info(
+                    "  %s block %d/%d complete (%d scenes, %.1fs)",
+                    out_tif.name,
+                    done_blocks,
+                    total_blocks,
+                    len(blk_items),
+                    time.time() - t_blk,
+                )
 
     tmp_tif.replace(out_tif)
     valid_pct = float((valid_px_count / max(1, aoi_px_count)) * 100.0)
@@ -201,7 +247,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     res_m = float(ctx.raw["compute"].get("s2_resolution_m", 10.0))
 
     summary = {}
-    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 6)):
+    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 8)):
         for yr in years:
             for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
                 out_tif = s2_dir / f"s2_{yr}_{season}_10m_utm.tif"
