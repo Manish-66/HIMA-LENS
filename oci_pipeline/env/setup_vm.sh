@@ -49,7 +49,7 @@ sudo apt-get install -y \
   libgeos-dev libproj-dev libspatialindex-dev \
   osmium-tool sqlite3 libsqlite3-dev zlib1g-dev \
   postgresql postgresql-contrib postgis libpq-dev \
-  awscli rclone ca-certificates gnupg
+  rclone ca-certificates gnupg
 
 # 3. Build felt/tippecanoe from source (ensures full PMTiles output support)
 echo ""
@@ -123,14 +123,16 @@ echo ""
 echo "[7/7] Provisioning Python environment with uv..."
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
-  export PATH="$HOME/.local/bin:$PATH"
 fi
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 VENV_DIR="${DATA_ROOT}/venv"
 uv venv "${VENV_DIR}" --python 3.11 || uv venv "${VENV_DIR}"
 source "${VENV_DIR}/bin/activate"
 uv pip install --upgrade pip wheel setuptools
 uv pip install -r "${SCRIPT_DIR}/requirements.txt"
+uv pip install awscli
+sudo ln -sf "${VENV_DIR}/bin/aws" /usr/local/bin/aws || true
 
 echo ""
 echo "================================================================="
