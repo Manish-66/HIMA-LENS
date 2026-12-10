@@ -36,7 +36,9 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_ROOT="${DATA_ROOT:-/mnt/data/himalens}"
 VENV_PY="${DATA_ROOT}/venv/bin/python"
-if [[ ! -x "${VENV_PY}" ]]; then
+if [[ -x "${VENV_PY}" ]]; then
+  export PATH="${DATA_ROOT}/venv/bin:${PATH}"
+else
   VENV_PY="$(command -v python3)"
 fi
 

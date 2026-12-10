@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 
 from src.common.checkpoint import is_task_done, mark_task_done
@@ -35,9 +36,10 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     zmax = int(ctx.raw["tiles"].get("terrain_zoom_max", 12))
     z13_limit_mb = float(ctx.raw["tiles"].get("terrain_zoom_13_max_mb", 1536))
 
+    rio_bin = str(Path(sys.executable).parent / "rio")
     terrain_mbt = s5 / "hp_terrain_rgb.mbtiles"
     run_cmd([
-        "rio", "rgbify",
+        rio_bin, "rgbify",
         "-b", "-10000",
         "-i", "0.1",
         "--min-z", str(zmin),
@@ -54,7 +56,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
         terrain_mbt_13 = s5 / "hp_terrain_rgb_z13.mbtiles"
         try:
             run_cmd([
-                "rio", "rgbify",
+                rio_bin, "rgbify",
                 "-b", "-10000",
                 "-i", "0.1",
                 "--min-z", str(zmin),
