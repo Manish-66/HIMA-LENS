@@ -55,7 +55,7 @@ def _build_seasonal_composite(
         bounds=bounds_utm,
         chunksize=(4, 1, 1024, 1024),
         dtype="float32",
-        fill_value=np.nan,
+        fill_value=np.float32(np.nan),
         rescale=False,
     )
 
