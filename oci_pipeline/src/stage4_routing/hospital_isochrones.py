@@ -34,7 +34,7 @@ def run(ctx: PipelineContext, bundle: dict | None = None, force: bool = False) -
         mark_task_done(ctx.checkpoints_dir, "stage4_isochrones", ctx.mode, {"isochrones": str(out_iso)}, {"polygons": 0})
         return {"polygons": 0}
 
-    hub_nodes = hubs["graph_node"].astype(int).tolist()
+    hub_nodes = sorted(set(hubs["graph_node"].astype(int).tolist()))
     dist_mat = np.asarray(g.distances(source=hub_nodes, weights="weight"), dtype="float64")
     min_minutes = np.min(dist_mat, axis=0)
 
