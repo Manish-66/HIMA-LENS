@@ -139,9 +139,9 @@ oci_genai:
   compartment_id: "${OCI_COMPARTMENT_ID:-}"
   endpoint: "${OCI_GENAI_ENDPOINT:-}"
   embed_model: "cohere.embed-v4.0"
-  chat_model: "google.gemini-2.5-flash"
+  chat_model: "cohere.command-a-03-2025"
   top_k_cells: 5000
-  max_concurrent: 8
+  max_concurrent: 4
 
 postgis:
   dsn: "postgresql://himalens:himalens_local@localhost:5432/himalens"
