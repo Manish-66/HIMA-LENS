@@ -16,55 +16,40 @@ from src.common.config import PipelineContext
 logger = logging.getLogger("himalens.stage3.shap_matrix")
 
 
-def _compute_native_treeshap_drivers(
-    bundle: dict,
-    X: np.ndarray,
-    cols: list[str],
-    n_threads: int,
-) -> list[str]:
+def _compute_native_treeshap(bundle: dict, X: np.ndarray, n_threads: int) -> np.ndarray:
     """
-    Compute exact TreeSHAP values via XGBoost / LightGBM native multi-threaded C++
-    engines (pred_contribs=True / pred_contrib=True), avoiding Linux fork()+OpenMP deadlocks.
+    Use native C++ multithreaded TreeSHAP directly inside XGBoost / LightGBM.
+    Avoids Linux fork() + OpenMP deadlocks while remaining 100% exact TreeSHAP.
     """
     winner = bundle["winner"]
-    model = bundle["xgb_model"] if winner == "XGBoost" else bundle["lgb_model"]
-
-    batch_size = 50000
-    top_drivers: list[str] = []
-
     if winner == "XGBoost":
-        booster = model.get_booster()
+        booster = bundle["xgb_model"].get_booster()
         booster.set_param({"nthread": n_threads})
-        for i in range(0, len(X), batch_size):
-            X_blk = X[i : i + batch_size]
-            contribs = booster.predict(xgb.DMatrix(X_blk, feature_names=cols), pred_contribs=True)[:, :-1]
-            top_idx_mat = np.argsort(-np.abs(contribs), axis=1)[:, :3]
-            for r in range(len(X_blk)):
-                idxs = top_idx_mat[r]
-                top_drivers.append(json.dumps([
-                    {
-                        "feature": cols[j],
-                        "value": round(float(X_blk[r, j]), 3),
-                        "impact": round(float(contribs[r, j]), 4),
-                    }
-                    for j in idxs
-                ]))
+        # pred_contribs returns (N, F + 1) with bias in last column
+        contribs = booster.predict(xgb.DMatrix(X), pred_contribs=True)
+        return np.asarray(contribs[:, :-1], dtype="float32")
     else:
-        for i in range(0, len(X), batch_size):
-            X_blk = X[i : i + batch_size]
-            contribs = np.asarray(model.predict(X_blk, pred_contrib=True), dtype="float32")[:, :-1]
-            top_idx_mat = np.argsort(-np.abs(contribs), axis=1)[:, :3]
-            for r in range(len(X_blk)):
-                idxs = top_idx_mat[r]
-                top_drivers.append(json.dumps([
-                    {
-                        "feature": cols[j],
-                        "value": round(float(X_blk[r, j]), 3),
-                        "impact": round(float(contribs[r, j]), 4),
-                    }
-                    for j in idxs
-                ]))
-    return top_drivers
+        lgb_model = bundle["lgb_model"]
+        lgb_model.set_params(n_jobs=n_threads)
+        contribs = np.asarray(lgb_model.predict(X, pred_contrib=True), dtype="float32")
+        return contribs[:, :-1]
+
+
+def _format_top3_drivers(X_chunk: np.ndarray, shap_chunk: np.ndarray, cols: list[str]) -> list[str]:
+    top3_idx = np.argsort(-np.abs(shap_chunk), axis=1)[:, :3]
+    out: list[str] = []
+    for row_i in range(len(X_chunk)):
+        idxs = top3_idx[row_i]
+        drivers = [
+            {
+                "feature": cols[int(j)],
+                "value": round(float(X_chunk[row_i, int(j)]), 3),
+                "impact": round(float(shap_chunk[row_i, int(j)]), 4),
+            }
+            for j in idxs
+        ]
+        out.append(json.dumps(drivers))
+    return out
 
 
 def _compute_rainfall_risk(p_base: np.ndarray, qcrit: np.ndarray, slope_p90: np.ndarray, rain_mm: float) -> np.ndarray:
@@ -81,7 +66,6 @@ def _compute_rainfall_risk(p_base: np.ndarray, qcrit: np.ndarray, slope_p90: np.
     slope_gate = np.clip((slope_p90 - 6.0) / 14.0, 0.0, 1.0)
     rain_norm = np.clip(rain_mm / 200.0, 0.0, 1.0)
 
-    # Smooth physical boost in logit/probability space
     surge = slope_gate * (0.14 * rain_norm + 0.24 * (1.0 / (1.0 + np.exp(-2.5 * excess_ratio))))
     p_dyn = 1.0 - (1.0 - np.clip(p_base, 0.0, 0.995)) * np.exp(-surge * 1.45)
     return np.clip(p_dyn, 0.0, 1.0).astype("float32")
@@ -133,8 +117,13 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
 
     gdf["risk_tier"] = _assign_risk_tier(gdf["risk_rain_120mm"].to_numpy(), ctx.raw["ml"]["risk_tiers"])
 
-    logger.info("Running native C++ multi-threaded TreeSHAP across %d H3 Res 9 hexagons (%d threads)...", len(X), ctx.max_workers)
-    top_drivers = _compute_native_treeshap_drivers(bundle, X, cols, ctx.max_workers)
+    logger.info("Computing native multithreaded C++ TreeSHAP across %d H3 Res 9 hexagons (%d threads)...", len(X), ctx.max_workers)
+    chunk_size = 50000
+    top_drivers: list[str] = []
+    for i in range(0, len(X), chunk_size):
+        X_ch = X[i : i + chunk_size]
+        shap_ch = _compute_native_treeshap(bundle, X_ch, ctx.max_workers)
+        top_drivers.extend(_format_top3_drivers(X_ch, shap_ch, cols))
 
     gdf["top_drivers_json"] = top_drivers
     gdf.to_parquet(out_scored, index=False)

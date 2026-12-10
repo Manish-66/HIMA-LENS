@@ -101,16 +101,21 @@ def _detect_year_scars(
             )
 
         filtered = np.where(np.isin(labeled, keep_labels), labeled, 0).astype("int32")
+        # Vectorized per-label mean across all scar objects in O(pixels) instead of O(scars * pixels)
+        mean_slp_arr = ndimage.mean(np.nan_to_num(slp, nan=0.0), labels=filtered, index=keep_labels)
+        mean_dndvi_arr = ndimage.mean(np.nan_to_num(d_ndvi, nan=0.0), labels=filtered, index=keep_labels)
+        mean_dbsi_arr = ndimage.mean(np.nan_to_num(d_bsi, nan=0.0), labels=filtered, index=keep_labels)
+        stat_map = {
+            int(lbl): (float(ms), float(mdn), float(mdb))
+            for lbl, ms, mdn, mdb in zip(keep_labels, mean_slp_arr, mean_dndvi_arr, mean_dbsi_arr)
+        }
         rows = []
         for geom_dict, lbl_val in shapes(filtered, mask=(filtered > 0), transform=transform):
             lbl = int(lbl_val)
             poly = shape(geom_dict)
-            if poly.area < min_area:
+            if poly.area < min_area or lbl not in stat_map:
                 continue
-            m = filtered == lbl
-            m_slp = float(np.nanmean(slp[m]))
-            m_dndvi = float(np.nanmean(d_ndvi[m]))
-            m_dbsi = float(np.nanmean(d_bsi[m]))
+            m_slp, m_dndvi, m_dbsi = stat_map[lbl]
             sev = float(np.clip(abs(m_dndvi) * 1.2 + m_dbsi * 1.4 + (m_slp / 60.0) * 0.4, 0.0, 1.0))
             rows.append({
                 "year": year,

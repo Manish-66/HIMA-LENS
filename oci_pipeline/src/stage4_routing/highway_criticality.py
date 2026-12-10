@@ -17,16 +17,26 @@ logger = logging.getLogger("himalens.stage4.criticality")
 
 _G_BASE: ig.Graph | None = None
 _G_SETTLE_NODES: list[int] = []
+_G_SETTLE_WEIGHTS: np.ndarray | None = None
 _G_HUB_NODES: list[int] = []
 _G_BASELINE_MIN: np.ndarray | None = None
 
 
-def _init_worker(edges_list, weights, n_verts: int, settle_nodes: list[int], hub_nodes: list[int], baseline_min: np.ndarray):
-    global _G_BASE, _G_SETTLE_NODES, _G_HUB_NODES, _G_BASELINE_MIN
+def _init_worker(
+    edges_list,
+    weights,
+    n_verts: int,
+    settle_nodes: list[int],
+    settle_weights: np.ndarray,
+    hub_nodes: list[int],
+    baseline_min: np.ndarray,
+):
+    global _G_BASE, _G_SETTLE_NODES, _G_SETTLE_WEIGHTS, _G_HUB_NODES, _G_BASELINE_MIN
     g = ig.Graph(n=n_verts, edges=edges_list, directed=False)
     g.es["weight"] = weights
     _G_BASE = g
     _G_SETTLE_NODES = settle_nodes
+    _G_SETTLE_WEIGHTS = settle_weights
     _G_HUB_NODES = hub_nodes
     _G_BASELINE_MIN = baseline_min
 
@@ -36,11 +46,12 @@ def _eval_edge_cut(task: tuple[int, list[int], float, int, int]) -> dict:
     g_mod = _G_BASE.copy()
     g_mod.delete_edges(edge_indices)
 
-    # Compute shortest distance from all hub nodes to every vertex without these edges
+    # Compute shortest distance from all hub nodes to every unique settlement vertex without these edges
     if _G_HUB_NODES and _G_SETTLE_NODES:
         mat = g_mod.distances(source=_G_HUB_NODES, target=_G_SETTLE_NODES, weights="weight")
         min_post = np.min(np.asarray(mat, dtype="float64"), axis=0)
-        isolated = int(np.sum(np.isinf(min_post) & np.isfinite(_G_BASELINE_MIN)))
+        cut_mask = np.isinf(min_post) & np.isfinite(_G_BASELINE_MIN)
+        isolated = int(np.sum(_G_SETTLE_WEIGHTS[cut_mask]))
     else:
         isolated = 0
 
@@ -103,8 +114,14 @@ def run(ctx: PipelineContext, bundle: dict | None = None, force: bool = False) -
         sweep_df = cand_edges.copy()
     sweep_df = sweep_df.sort_values("risk_rain_120mm", ascending=False).head(300 if ctx.mode == "test" else 1500).reset_index(drop=True)
 
-    settle_nodes = settlements["graph_node"].astype(int).tolist() if not settlements.empty else []
-    hub_nodes = hubs["graph_node"].astype(int).tolist() if not hubs.empty else []
+    if not settlements.empty:
+        counts = settlements["graph_node"].astype(int).value_counts().sort_index()
+        settle_nodes = counts.index.tolist()
+        settle_weights = counts.to_numpy(dtype="int64")
+    else:
+        settle_nodes = []
+        settle_weights = np.array([], dtype="int64")
+    hub_nodes = sorted(set(hubs["graph_node"].astype(int).tolist())) if not hubs.empty else []
 
     if hub_nodes and settle_nodes:
         base_mat = g.distances(source=hub_nodes, target=settle_nodes, weights="weight")
@@ -123,7 +140,7 @@ def run(ctx: PipelineContext, bundle: dict | None = None, force: bool = False) -
     logger.info("Running parallel edge-removal criticality sweep across %d highway corridors...", len(tasks))
     results = []
     if len(tasks) <= 20 or ctx.max_workers <= 1:
-        _init_worker(edges_tuples, weights, g.vcount(), settle_nodes, hub_nodes, baseline_min)
+        _init_worker(edges_tuples, weights, g.vcount(), settle_nodes, settle_weights, hub_nodes, baseline_min)
         for t in tasks:
             results.append(_eval_edge_cut(t))
     else:
@@ -131,7 +148,7 @@ def run(ctx: PipelineContext, bundle: dict | None = None, force: bool = False) -
             max_workers=min(ctx.max_workers, 24),
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_worker,
-            initargs=(edges_tuples, weights, g.vcount(), settle_nodes, hub_nodes, baseline_min),
+            initargs=(edges_tuples, weights, g.vcount(), settle_nodes, settle_weights, hub_nodes, baseline_min),
         ) as pool:
             for r in pool.map(_eval_edge_cut, tasks, chunksize=8):
                 results.append(r)
