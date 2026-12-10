@@ -18,8 +18,10 @@ graphify-out/
 
 # Python virtual environment & bytecode
 .venv/
-env/
+/env/
 venv/
+!oci_pipeline/env/
+!oci_pipeline/env/**
 pyvenv.cfg
 __pycache__/
 *.py[cod]

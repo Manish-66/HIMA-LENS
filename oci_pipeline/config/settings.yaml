@@ -1,0 +1,147 @@
+# ==============================================================================
+# HIMA-LENS Master Pipeline Configuration
+# ==============================================================================
+
+paths:
+  data_root: "/mnt/data/himalens"
+  export_dir: "/mnt/data/export"
+  inputs_dir: "/mnt/data/inputs"
+  # Local HIMA-LENS repository data root (auto-resolved relative to repo root if exists)
+  repo_assets_root: "../"
+  historical_landslides_csv: "/mnt/data/inputs/hp_landslides.csv"
+  hp_boundary_path: "AUTO"
+  ddmp_pdfs_dir: "/mnt/data/inputs/ddmp_pdfs"
+
+# Built-in HIMA-LENS rich dataset assets (relative to parent repo_assets_root)
+local_assets:
+  landslides_points_geojson: "data/landslides_clean.geojson"
+  mandi_survey_xlsx: "data/data.xlsx"
+  landslide_polygons_hp_geojson: "static/data/landslide_polygons_hp.geojson"
+  landslide_polygons_mandi_geojson: "static/data/landslide_polygons_mandi.geojson"
+  district_boundaries_geojson: "data/district_boundaries.geojson"
+  community_reports_json: "data/community_reports.json"
+  historical_events_json: "data/historical_events.json"
+  mandi_roads_geojson: "static/data/mandi_roads.geojson"
+  bhukosh_geology_index_json: "data/geotech_standards/bhukosh_geology_index.json"
+  lpkx_dir: "Mandi_data/BTech Students"
+  geotech_standards_dir: "data/geotech_standards"
+  standards_pdfs:
+    - "2008 - Circular.pdf"
+    - "Bio-engineering.pdf"
+
+crs:
+  storage: "EPSG:4326"
+  metric: "EPSG:32643"
+  web_mercator: "EPSG:3857"
+
+bboxes:
+  # Full Himachal Pradesh bounding box [min_lon, min_lat, max_lon, max_lat]
+  full:
+    name: "Himachal Pradesh"
+    min_lon: 75.50
+    min_lat: 30.30
+    max_lon: 79.10
+    max_lat: 33.30
+    buffer_km: 10.0
+  # Smoke-test bounding box: Mandi District [min_lon, min_lat, max_lon, max_lat]
+  test:
+    name: "Mandi District (Smoke Test)"
+    min_lon: 76.70
+    min_lat: 31.50
+    max_lon: 77.25
+    max_lat: 31.95
+    buffer_km: 5.0
+
+compute:
+  max_workers: "AUTO"          # resolves to min(nproc - 2, 48)
+  max_ram_fraction: 0.72       # keep peak RAM < 75% of system memory
+  gdal_cachemax_mb: "AUTO"     # resolved dynamically from available RAM
+  dem_resolution_m: 30.0
+  s2_resolution_m: 10.0
+
+data_sources:
+  copernicus_dem_s3: "s3://copernicus-dem-30m"
+  worldcover_s3: "s3://esa-worldcover/v200/2021/map"
+  soilgrids_wcs_base: "https://files.isric.org/soilgrids/latest/data"
+  geofabrik_pbf_url: "https://download.geofabrik.de/asia/india/northern-zone-latest.osm.pbf"
+  earth_search_stac: "https://earth-search.aws.element84.com/v1"
+  sentinel2:
+    collection: "sentinel-2-l2a"
+    max_cloud_pct: 20
+    years: [2022, 2023, 2024, 2025]
+    pre_monsoon_window: ["04-01", "05-31"]
+    post_monsoon_window: ["10-01", "11-30"]
+  rainfall:
+    chirps_base_url: "https://data.chc.ucsb.edu/products/CHIRPS-2.0/global_daily/cogs/p05"
+    open_meteo_archive_url: "https://archive-api.open-meteo.com/v1/archive"
+    years: [2020, 2021, 2022, 2023, 2024]
+
+physics:
+  shalstab:
+    soil_depth_m: 1.5
+    soil_unit_weight_kn_m3: 19.5
+    water_unit_weight_kn_m3: 9.81
+    transmissivity_m2_day: 22.0
+    min_tan_slope: 0.001
+  scar_detection:
+    min_slope_deg: 15.0
+    max_delta_ndvi: -0.20
+    min_delta_bsi: 0.12
+    min_area_m2: 400.0
+
+h3:
+  primary_res: 9
+  parent_resolutions: [8, 7]
+
+ml:
+  neg_buffer_m: 500.0
+  negative_ratio: 3.0
+  cv_folds: 5
+  optuna_trials_test: 10
+  optuna_trials_full: 35
+  random_state: 42
+  rainfall_scenarios_mm: [0, 25, 60, 120, 200]
+  risk_tiers:
+    low_max: 0.30
+    moderate_max: 0.55
+    high_max: 0.78
+
+routing:
+  high_risk_threshold_120mm: 0.65
+  priority_nhs: ["NH3", "NH5", "NH154", "NH305", "NH505", "NH707", "NH-3", "NH-5", "NH-154", "NH-305", "NH-505", "NH-707"]
+  segment_group_m: 750.0
+  isochrone_minutes: [30, 60, 120]
+  hub_cities:
+    - {name: "Shimla (IGMC)", lat: 31.1064, lon: 77.1815}
+    - {name: "Mandi (Zonal Hospital)", lat: 31.7088, lon: 76.9320}
+    - {name: "Kullu (Regional Hospital)", lat: 31.9579, lon: 77.1095}
+    - {name: "Dharamshala (Zonal Hospital)", lat: 32.2190, lon: 76.3234}
+    - {name: "Chamba (Medical College)", lat: 32.5534, lon: 76.1258}
+    - {name: "Hamirpur (Medical College)", lat: 31.6862, lon: 76.5213}
+    - {name: "Bilaspur (AIIMS / Regional)", lat: 31.3414, lon: 76.7623}
+    - {name: "Solan (Regional Hospital)", lat: 30.9045, lon: 77.0967}
+    - {name: "Nahan (Medical College)", lat: 30.5596, lon: 77.2950}
+    - {name: "Una (Regional Hospital)", lat: 31.4685, lon: 76.2708}
+    - {name: "Rampur / Reckong Peo", lat: 31.5408, lon: 78.2750}
+    - {name: "Keylong (Lahaul)", lat: 32.5710, lon: 77.0320}
+
+tiles:
+  vector_archive: "hp_himalens_vectors.pmtiles"
+  terrain_archive: "hp_terrain_rgb.pmtiles"
+  terrain_zoom_min: 6
+  terrain_zoom_max: 12
+  terrain_zoom_13_max_mb: 1536
+
+oci_genai:
+  enabled: true
+  config_path: "~/.oci/config"
+  profile: "DEFAULT"
+  compartment_id: "${OCI_COMPARTMENT_ID:-}"
+  endpoint: "${OCI_GENAI_ENDPOINT:-}"
+  embed_model: "cohere.embed-v4.0"
+  chat_model: "google.gemini-2.5-flash"
+  top_k_cells: 5000
+  max_concurrent: 8
+
+postgis:
+  dsn: "postgresql://himalens:himalens_local@localhost:5432/himalens"

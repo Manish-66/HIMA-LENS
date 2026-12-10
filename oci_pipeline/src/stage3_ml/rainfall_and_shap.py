@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import json
+import logging
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import geopandas as gpd
+import joblib
+import numpy as np
+import pandas as pd
+import shap
+
+from src.common.checkpoint import is_task_done, mark_task_done
+from src.common.config import PipelineContext
+
+logger = logging.getLogger("himalens.stage3.shap_matrix")
+
+_G_EXPLAINER = None
+_G_COLS: list[str] = []
+
+
+def _init_shap_worker(bundle_path: str) -> None:
+    global _G_EXPLAINER, _G_COLS
+    bundle = joblib.load(bundle_path)
+    model = bundle["xgb_model"] if bundle["winner"] == "XGBoost" else bundle["lgb_model"]
+    _G_EXPLAINER = shap.TreeExplainer(model)
+    _G_COLS = bundle["feature_cols"]
+
+
+def _explain_chunk(X_chunk: np.ndarray) -> list[str]:
+    vals = _G_EXPLAINER.shap_values(X_chunk)
+    if isinstance(vals, list):
+        vals = vals[-1]
+    vals = np.asarray(vals, dtype="float32")
+    out: list[str] = []
+    for row_i in range(len(X_chunk)):
+        sv = vals[row_i]
+        # Rank positive/absolute drivers so top physical contributors surface cleanly
+        top_idx = np.argsort(-np.abs(sv))[:3]
+        drivers = [
+            {
+                "feature": _G_COLS[j],
+                "value": round(float(X_chunk[row_i, j]), 3),
+                "impact": round(float(sv[j]), 4),
+            }
+            for j in top_idx
+        ]
+        out.append(json.dumps(drivers))
+    return out
+
+
+def _compute_rainfall_risk(p_base: np.ndarray, qcrit: np.ndarray, slope_p90: np.ndarray, rain_mm: float) -> np.ndarray:
+    """
+    Couples calibrated static ML susceptibility with physical SHALSTAB threshold q_crit:
+    - If 24h rain >= q_crit on sloped terrain (slope_p90 >= 8 deg), hydrological destabilization lifts probability.
+    - Flat floodplains (slope_p90 < 6 deg or q_crit >= 450) remain damped against spurious slide triggers.
+    """
+    if rain_mm <= 0.0:
+        return np.clip(p_base, 0.0, 1.0).astype("float32")
+
+    q_safe = np.maximum(qcrit, 5.0)
+    excess_ratio = np.clip((rain_mm - q_safe) / np.maximum(q_safe, 25.0), -1.0, 3.0)
+    slope_gate = np.clip((slope_p90 - 6.0) / 14.0, 0.0, 1.0)
+    rain_norm = np.clip(rain_mm / 200.0, 0.0, 1.0)
+
+    # Smooth physical boost in logit/probability space
+    surge = slope_gate * (0.14 * rain_norm + 0.24 * (1.0 / (1.0 + np.exp(-2.5 * excess_ratio))))
+    p_dyn = 1.0 - (1.0 - np.clip(p_base, 0.0, 0.995)) * np.exp(-surge * 1.45)
+    return np.clip(p_dyn, 0.0, 1.0).astype("float32")
+
+
+def _assign_risk_tier(score: np.ndarray, cfg: dict) -> list[str]:
+    low_m = float(cfg["low_max"])
+    mod_m = float(cfg["moderate_max"])
+    high_m = float(cfg["high_max"])
+    tiers = []
+    for s in score:
+        if s < low_m:
+            tiers.append("LOW")
+        elif s < mod_m:
+            tiers.append("MODERATE")
+        elif s < high_m:
+            tiers.append("HIGH")
+        else:
+            tiers.append("CRITICAL")
+    return tiers
+
+
+def run(ctx: PipelineContext, force: bool = False) -> dict:
+    s3 = ctx.stage_dir("stage3")
+    features_pq = s3 / "hp_h3_res9_features.parquet"
+    bundle_path = s3 / "hp_model_bundle.joblib"
+    out_scored = ctx.mode_export_dir / "hp_h3_res9_scored.parquet"
+
+    if not force and is_task_done(ctx.checkpoints_dir, "stage3_rainfall_shap", [out_scored]):
+        logger.info("Skipping stage3_rainfall_shap (checkpoint valid).")
+        return {"status": "cached"}
+
+    gdf = gpd.read_parquet(features_pq)
+    bundle = joblib.load(bundle_path)
+    cols = bundle["feature_cols"]
+    model = bundle["xgb_model"] if bundle["winner"] == "XGBoost" else bundle["lgb_model"]
+    calibrator = bundle["calibrator"]
+
+    X = gdf[cols].to_numpy(dtype="float32")
+    raw_prob = model.predict_proba(X)[:, 1]
+    p_base = calibrator.predict(raw_prob).astype("float32")
+
+    qcrit = gdf["qcrit_min"].to_numpy(dtype="float32")
+    slope_p90 = gdf["slope_p90"].to_numpy(dtype="float32")
+    scenarios = [int(v) for v in ctx.raw["ml"]["rainfall_scenarios_mm"]]
+
+    for mm in scenarios:
+        gdf[f"risk_rain_{mm}mm"] = _compute_rainfall_risk(p_base, qcrit, slope_p90, float(mm))
+
+    gdf["risk_tier"] = _assign_risk_tier(gdf["risk_rain_120mm"].to_numpy(), ctx.raw["ml"]["risk_tiers"])
+
+    logger.info("Running parallel TreeSHAP across %d H3 Res 9 hexagons (%d workers)...", len(X), ctx.max_workers)
+    chunk_size = max(1000, min(15000, len(X) // max(1, ctx.max_workers) + 1))
+    chunks = [X[i : i + chunk_size] for i in range(0, len(X), chunk_size)]
+
+    top_drivers: list[str] = []
+    if len(chunks) == 1 or ctx.max_workers <= 1:
+        _init_shap_worker(str(bundle_path))
+        for ch in chunks:
+            top_drivers.extend(_explain_chunk(ch))
+    else:
+        with ProcessPoolExecutor(
+            max_workers=min(ctx.max_workers, len(chunks)),
+            initializer=_init_shap_worker,
+            initargs=(str(bundle_path),),
+        ) as pool:
+            for res_list in pool.map(_explain_chunk, chunks):
+                top_drivers.extend(res_list)
+
+    gdf["top_drivers_json"] = top_drivers
+    gdf.to_parquet(out_scored, index=False)
+
+    tier_counts = pd.Series(gdf["risk_tier"]).value_counts().to_dict()
+    metrics = {
+        "scored_cells": len(gdf),
+        "tier_counts_120mm": tier_counts,
+        "output_mb": round(out_scored.stat().st_size / (1024 ** 2), 2),
+    }
+    mark_task_done(
+        ctx.checkpoints_dir,
+        "stage3_rainfall_shap",
+        ctx.mode,
+        {"scored_parquet": str(out_scored)},
+        metrics,
+    )
+    return metrics
