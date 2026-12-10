@@ -7,16 +7,18 @@ import logging
 import os
 import sqlite3
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 import geopandas as gpd
+import numpy as np
 import oci
 import pandas as pd
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -36,29 +38,45 @@ def _init_oci_clients(ctx, logger):
     enabled_env = os.environ.get("ENABLE_OCI_GENAI_STAGE", "").lower()
     if enabled_env == "false" or not ctx.raw["oci_genai"].get("enabled", True):
         logger.info("Stage 6 disabled via config/env; skipping cleanly.")
-        return None, None, None
+        return None, None, None, None
 
     compartment_id = os.environ.get("OCI_COMPARTMENT_ID") or ctx.raw["oci_genai"].get("compartment_id", "")
     endpoint = os.environ.get("OCI_GENAI_ENDPOINT") or ctx.raw["oci_genai"].get("endpoint", "")
-    if not compartment_id or "<FILL_ME>" in compartment_id or not endpoint or "<FILL_ME>" in endpoint:
-        logger.warning("OCI_COMPARTMENT_ID or OCI_GENAI_ENDPOINT not configured; skipping Stage 6 cleanly.")
-        return None, None, None
 
     cfg_path = Path(os.path.expanduser(ctx.raw["oci_genai"].get("config_path", "~/.oci/config")))
     try:
         if cfg_path.exists():
             oci_cfg = oci.config.from_file(str(cfg_path), ctx.raw["oci_genai"].get("profile", "DEFAULT"))
+            region = oci_cfg.get("region", "ap-hyderabad-1")
+            if not compartment_id or "<FILL_ME>" in compartment_id:
+                compartment_id = oci_cfg.get("tenancy", "")
+            if not endpoint or "<FILL_ME>" in endpoint:
+                endpoint = f"https://inference.generativeai.{region}.oci.oraclecloud.com"
             genai_client = oci.generative_ai_inference.GenerativeAiInferenceClient(config=oci_cfg, service_endpoint=endpoint)
+            mgmt_ep = endpoint.replace("inference.generativeai.", "generativeai.")
+            mgmt_client = oci.generative_ai.GenerativeAiClient(config=oci_cfg, service_endpoint=mgmt_ep)
         else:
             signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+            if not compartment_id or "<FILL_ME>" in compartment_id:
+                compartment_id = signer.tenancy_id
+            region = getattr(signer, "region", None) or "ap-hyderabad-1"
+            if not endpoint or "<FILL_ME>" in endpoint:
+                endpoint = f"https://inference.generativeai.{region}.oci.oraclecloud.com"
             genai_client = oci.generative_ai_inference.GenerativeAiInferenceClient(config={}, signer=signer, service_endpoint=endpoint)
-        return genai_client, compartment_id, endpoint
+            mgmt_ep = endpoint.replace("inference.generativeai.", "generativeai.")
+            mgmt_client = oci.generative_ai.GenerativeAiClient(config={}, signer=signer, service_endpoint=mgmt_ep)
+
+        # Verify authorization before starting batch
+        models = mgmt_client.list_models(compartment_id=compartment_id).data.items
+        model_caps = {m.display_name: list(m.capabilities) for m in models}
+        logger.info("OCI GenAI connected (%s). Available models: %s", endpoint, list(model_caps.keys()))
+        return genai_client, compartment_id, endpoint, model_caps
     except Exception as exc:
-        logger.warning("OCI SDK auth unavailable (%s); skipping Stage 6 cleanly.", exc)
-        return None, None, None
+        logger.warning("OCI GenAI auth/endpoint unavailable (%s); skipping Stage 6 cleanly.", exc)
+        return None, None, None, None
 
 
-def _build_ddmp_rag_embeddings(ctx, genai_client, compartment_id: str, logger) -> int:
+def _build_ddmp_rag_embeddings(ctx, genai_client, compartment_id: str, model_caps: dict, logger) -> int:
     pdf_dir = ctx.inputs_dir / "ddmp_pdfs"
     out_pq = ctx.mode_export_dir / "hp_ddmp_rag_embeddings.parquet"
     pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.exists() else []
@@ -88,18 +106,31 @@ def _build_ddmp_rag_embeddings(ctx, genai_client, compartment_id: str, logger) -
     if not chunks:
         return 0
 
-    embed_model = ctx.raw["oci_genai"].get("embed_model", "cohere.embed-v4.0")
+    embed_models = [name for name, caps in model_caps.items() if "TEXT_EMBEDDINGS" in caps or "embed" in name.lower()]
     embeddings: list[list[float]] = []
-    for i in range(0, len(chunks), 48):
-        batch = [c["chunk_text"] for c in chunks[i : i + 48]]
-        req = oci.generative_ai_inference.models.EmbedTextDetails(
-            inputs=batch,
-            serving_mode=oci.generative_ai_inference.models.OnDemandServingMode(model_id=embed_model),
-            compartment_id=compartment_id,
-            input_type="SEARCH_DOCUMENT",
-        )
-        resp = genai_client.embed_text(req)
-        embeddings.extend(resp.data.embeddings)
+
+    if embed_models:
+        embed_model = embed_models[0]
+        logger.info("Embedding %d PDF chunks using OCI GenAI model: %s", len(chunks), embed_model)
+        for i in range(0, len(chunks), 48):
+            batch = [c["chunk_text"] for c in chunks[i : i + 48]]
+            req = oci.generative_ai_inference.models.EmbedTextDetails(
+                inputs=batch,
+                serving_mode=oci.generative_ai_inference.models.OnDemandServingMode(model_id=embed_model),
+                compartment_id=compartment_id,
+                input_type="SEARCH_DOCUMENT",
+            )
+            resp = genai_client.embed_text(req)
+            embeddings.extend(resp.data.embeddings)
+    else:
+        logger.info("No OCI TEXT_EMBEDDINGS model in region; computing 256-dim TF-IDF + SVD embeddings for %d PDF chunks.", len(chunks))
+        texts = [c["chunk_text"] for c in chunks]
+        tfidf = TfidfVectorizer(max_features=4096, stop_words="english").fit_transform(texts)
+        n_comp = max(8, min(256, tfidf.shape[0] - 1, tfidf.shape[1] - 1))
+        dense = TruncatedSVD(n_components=n_comp, random_state=42).fit_transform(tfidf).astype("float32")
+        norms = np.linalg.norm(dense, axis=1, keepdims=True) + 1e-8
+        dense = dense / norms
+        embeddings = dense.tolist()
 
     df = pd.DataFrame(chunks)
     df["embedding"] = embeddings
@@ -149,11 +180,11 @@ def run_stage6(mode: str, force: bool = False) -> dict:
         logger.info("Skipping stage6_genai (checkpoint valid).")
         return {"status": "cached"}
 
-    genai_client, compartment_id, _ = _init_oci_clients(ctx, logger)
+    genai_client, compartment_id, _, model_caps = _init_oci_clients(ctx, logger)
     if genai_client is None:
         return {"status": "skipped_unconfigured"}
 
-    rag_count = _build_ddmp_rag_embeddings(ctx, genai_client, compartment_id, logger)
+    rag_count = _build_ddmp_rag_embeddings(ctx, genai_client, compartment_id, model_caps, logger)
 
     scored = gpd.read_parquet(ctx.mode_export_dir / "hp_h3_res9_scored.parquet")
     scored["priority_rank"] = scored["risk_rain_120mm"] + 0.15 * (scored["dist_road_m_min"] < 250.0).astype(float)
@@ -166,8 +197,14 @@ def run_stage6(mode: str, force: bool = False) -> dict:
             if line.strip():
                 done_ids.add(json.loads(line)["h3_id"])
 
-    todo = [row._asdict() if hasattr(row, "_asdict") else row for row in targets.to_dict("records") if row["h3_id"] not in done_ids]
-    chat_model = ctx.raw["oci_genai"].get("chat_model", "google.gemini-2.5-flash")
+    todo = [row for row in targets.to_dict("records") if row["h3_id"] not in done_ids]
+    pref_chat = ctx.raw["oci_genai"].get("chat_model", "google.gemini-2.5-flash")
+    if pref_chat in model_caps:
+        chat_model = pref_chat
+    else:
+        chat_candidates = [m for m, c in model_caps.items() if "CHAT" in c]
+        chat_model = chat_candidates[0] if chat_candidates else pref_chat
+    logger.info("Generating briefings for %d H3 cells using OCI model: %s", len(todo), chat_model)
     max_conc = int(ctx.raw["oci_genai"].get("max_concurrent", 8))
 
     generated = 0
@@ -183,7 +220,6 @@ def run_stage6(mode: str, force: bool = False) -> dict:
                 except Exception as exc:
                     logger.warning("Briefing failed for %s: %s", futs[fut], exc)
 
-    # Pack SQLite lookup index
     conn = sqlite3.connect(str(out_sqlite))
     conn.execute(
         "CREATE TABLE IF NOT EXISTS briefings (h3_id TEXT PRIMARY KEY, risk_summary TEXT, primary_mechanism TEXT, immediate_field_action TEXT, long_term_countermeasure TEXT)"
@@ -196,7 +232,7 @@ def run_stage6(mode: str, force: bool = False) -> dict:
     conn.commit()
     conn.close()
 
-    metrics = {"rag_chunks_embedded": rag_count, "briefings_total": len(records), "briefings_new": generated}
+    metrics = {"rag_chunks_embedded": rag_count, "briefings_total": len(records), "briefings_new": generated, "chat_model": chat_model}
     mark_task_done(
         ctx.checkpoints_dir,
         "stage6_genai",
