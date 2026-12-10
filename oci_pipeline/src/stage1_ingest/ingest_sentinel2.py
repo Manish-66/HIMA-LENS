@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 from pathlib import Path
 
 os.environ.setdefault("AWS_NO_SIGN_REQUEST", "YES")
@@ -27,7 +28,7 @@ VALID_SCL = (4, 5, 6, 7)
 
 
 @retry_with_backoff(max_attempts=4, base_delay_s=3.0)
-def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range: str, max_cloud: float):
+def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range: str, max_cloud: float, max_per_tile: int = 4):
     client = pystac_client.Client.open(stac_url)
     search = client.search(
         collections=[collection],
@@ -35,7 +36,19 @@ def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range
         datetime=dt_range,
         query={"eo:cloud_cover": {"lt": max_cloud}},
     )
-    return search.item_collection()
+    items = list(search.items())
+    # Group by MGRS tile (grid:code / s2:mgrs_tile) and keep cleanest scenes to keep median fast & cloud-free
+    by_tile: dict[str, list] = {}
+    for it in items:
+        props = it.properties
+        tile = props.get("grid:code") or f"{props.get('s2:utm_zone', '')}{props.get('s2:latitude_band', '')}{props.get('s2:grid_square', '')}" or "ALL"
+        by_tile.setdefault(str(tile), []).append(it)
+    selected = []
+    for tile, tile_items in sorted(by_tile.items()):
+        tile_items.sort(key=lambda x: float(x.properties.get("eo:cloud_cover", 100.0)))
+        selected.extend(tile_items[:max_per_tile])
+    logger.info("STAC matched %d scenes across %d tiles -> selected %d cleanest scenes (%s)", len(items), len(by_tile), len(selected), dt_range)
+    return selected
 
 
 def _build_seasonal_composite(
@@ -53,7 +66,7 @@ def _build_seasonal_composite(
         epsg=32643,
         resolution=res_m,
         bounds=bounds_utm,
-        chunksize=(4, 1, 1024, 1024),
+        chunksize=(-1, 1, 512, 512),
         dtype="float32",
         fill_value=np.float32(np.nan),
         rescale=False,
@@ -66,7 +79,9 @@ def _build_seasonal_composite(
 
     spectral = stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
     median_comp = spectral.median(dim="time", skipna=True).astype("float32")
-    computed = median_comp.compute()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        computed = median_comp.compute()
 
     arr = computed.to_numpy()  # shape: (4, H, W)
     # Earth Search L2A C1 scale (DN 0-10000 -> reflectance)

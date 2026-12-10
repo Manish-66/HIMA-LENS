@@ -166,11 +166,24 @@ def load_context(mode: str = "test", config_path: str | Path | None = None, data
 
 
 def setup_logger(name: str, logs_dir: Path | None = None) -> logging.Logger:
+    fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    # Ensure all child loggers under "himalens.*" emit cleanly to console and log file
+    root_hl = logging.getLogger("himalens")
+    if not root_hl.handlers:
+        root_hl.setLevel(logging.INFO)
+        sh_hl = logging.StreamHandler()
+        sh_hl.setFormatter(fmt)
+        root_hl.addHandler(sh_hl)
+        if logs_dir is not None:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            fh_hl = logging.FileHandler(logs_dir / f"{name}.log", encoding="utf-8")
+            fh_hl.setFormatter(fmt)
+            root_hl.addHandler(fh_hl)
+
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
     logger.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
     logger.addHandler(sh)
