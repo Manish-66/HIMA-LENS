@@ -7,6 +7,12 @@ from pathlib import Path
 
 os.environ.setdefault("AWS_NO_SIGN_REQUEST", "YES")
 os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+os.environ.setdefault("GDAL_HTTP_MAX_RETRY", "6")
+os.environ.setdefault("GDAL_HTTP_RETRY_DELAY", "2")
+os.environ.setdefault("GDAL_HTTP_TIMEOUT", "30")
+os.environ.setdefault("GDAL_HTTP_MULTIPLEX", "YES")
+os.environ.setdefault("VSI_CACHE", "TRUE")
+os.environ.setdefault("VSI_CACHE_SIZE", "50000000")
 
 import dask.config
 import geopandas as gpd
@@ -51,6 +57,7 @@ def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range
     return selected
 
 
+@retry_with_backoff(max_attempts=3, base_delay_s=4.0)
 def _build_seasonal_composite(
     items,
     bounds_utm: tuple[float, float, float, float],
@@ -60,6 +67,15 @@ def _build_seasonal_composite(
     if len(items) == 0:
         raise RuntimeError(f"Zero Sentinel-2 STAC scenes matched for {out_tif.name}")
 
+    gdal_env = stackstac.DEFAULT_GDAL_ENV.updated(
+        always=dict(
+            GDAL_HTTP_MAX_RETRY="6",
+            GDAL_HTTP_RETRY_DELAY="2",
+            GDAL_HTTP_TIMEOUT="30",
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+            AWS_NO_SIGN_REQUEST="YES",
+        )
+    )
     stack = stackstac.stack(
         items,
         assets=S2_ASSETS,
@@ -70,6 +86,7 @@ def _build_seasonal_composite(
         dtype="float32",
         fill_value=np.float32(np.nan),
         rescale=False,
+        gdal_env=gdal_env,
     )
 
     scl = stack.sel(band="scl")
@@ -145,7 +162,8 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     res_m = float(ctx.raw["compute"].get("s2_resolution_m", 10.0))
 
     summary = {}
-    with dask.config.set(scheduler="threads", num_workers=ctx.max_workers):
+    # Cap concurrent HTTP COG streams to 6 to prevent AWS S3 vsicurl connection drops
+    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 6)):
         for yr in years:
             for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
                 out_tif = s2_dir / f"s2_{yr}_{season}_10m_utm.tif"
