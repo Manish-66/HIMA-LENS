@@ -202,9 +202,13 @@ export default function () {{
     if k6_summary.exists():
         data = json.loads(k6_summary.read_text(encoding="utf-8"))
         metrics = data.get("metrics", {})
+        mvt_m = metrics.get("mvt_duration", {})
+        pm_m = metrics.get("pmtiles_duration", {})
+        mvt_vals = mvt_m.get("values", mvt_m)
+        pm_vals = pm_m.get("values", pm_m)
         return {
-            "mvt_p95_ms": round(metrics.get("mvt_duration", {}).get("p(95)", 0.0), 2),
-            "pmtiles_p95_ms": round(metrics.get("pmtiles_duration", {}).get("p(95)", 0.0), 2),
+            "mvt_p95_ms": round(float(mvt_vals.get("p(95)", 0.0)), 2),
+            "pmtiles_p95_ms": round(float(pm_vals.get("p(95)", 0.0)), 2),
         }
     return {}
 
