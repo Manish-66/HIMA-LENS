@@ -72,6 +72,14 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
             roads = gpd.GeoDataFrame(pd.concat([roads, mr_norm], ignore_index=True), geometry="geometry", crs=CRS_WGS84)
             logger.info("Merged %d local Mandi road geometries into road layer.", len(mr_norm))
 
+    for col in roads.columns:
+        if col == "geometry":
+            continue
+        if col == "length":
+            roads[col] = pd.to_numeric(roads[col], errors="coerce").fillna(0.0).astype("float64")
+        else:
+            roads[col] = roads[col].fillna("").astype(str)
+
     roads.to_parquet(out_roads, index=False)
 
     # 2. Waterways / Rivers
@@ -85,7 +93,10 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     if rivers is None or rivers.empty:
         rivers = gpd.GeoDataFrame({"name": [], "waterway": []}, geometry=[], crs=CRS_WGS84)
     else:
-        rivers = rivers[[c for c in ["id", "name", "waterway", "geometry"] if c in rivers.columns]].to_crs(CRS_WGS84)
+        rivers = rivers[[c for c in ["id", "name", "waterway", "geometry"] if c in rivers.columns]].to_crs(CRS_WGS84).copy()
+        for col in rivers.columns:
+            if col != "geometry":
+                rivers[col] = rivers[col].fillna("").astype(str)
     rivers.to_parquet(out_rivers, index=False)
 
     # 3. Settlements
@@ -99,7 +110,10 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     if settlements is None or settlements.empty:
         settlements = gpd.GeoDataFrame({"name": [], "place": []}, geometry=[], crs=CRS_WGS84)
     else:
-        settlements = settlements[[c for c in ["id", "name", "place", "population", "geometry"] if c in settlements.columns]].to_crs(CRS_WGS84)
+        settlements = settlements[[c for c in ["id", "name", "place", "population", "geometry"] if c in settlements.columns]].to_crs(CRS_WGS84).copy()
+        for col in settlements.columns:
+            if col != "geometry":
+                settlements[col] = settlements[col].fillna("").astype(str)
     settlements.to_parquet(out_settlements, index=False)
 
     # 4. Hospitals & Health Centers
@@ -115,7 +129,10 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     else:
         hospitals = hospitals.to_crs(CRS_UTM43N).copy()
         hospitals["geometry"] = hospitals.geometry.centroid
-        hospitals = hospitals[[c for c in ["id", "name", "amenity", "geometry"] if c in hospitals.columns]].to_crs(CRS_WGS84)
+        hospitals = hospitals[[c for c in ["id", "name", "amenity", "geometry"] if c in hospitals.columns]].to_crs(CRS_WGS84).copy()
+        for col in hospitals.columns:
+            if col != "geometry":
+                hospitals[col] = hospitals[col].fillna("").astype(str)
     hospitals.to_parquet(out_hospitals, index=False)
 
     metrics = {

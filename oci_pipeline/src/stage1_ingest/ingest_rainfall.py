@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -31,6 +32,7 @@ def _fetch_open_meteo_point(lat: float, lon: float, start_date: str, end_date: s
         "timezone": "Asia/Kolkata",
     })
     req = urllib.request.Request(f"{base_url}?{params}", headers={"User-Agent": "HIMA-LENS-Pipeline/1.0"})
+    time.sleep(0.15)
     with urllib.request.urlopen(req, timeout=30) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     daily = payload.get("daily", {})

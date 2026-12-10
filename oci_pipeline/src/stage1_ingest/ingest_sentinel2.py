@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
+
+os.environ.setdefault("AWS_NO_SIGN_REQUEST", "YES")
+os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
 
 import dask.config
 import geopandas as gpd
@@ -49,7 +53,7 @@ def _build_seasonal_composite(
         epsg=32643,
         resolution=res_m,
         bounds=bounds_utm,
-        chunksize={"time": 4, "band": 1, "y": 1024, "x": 1024},
+        chunksize=(4, 1, 1024, 1024),
         dtype="float32",
         fill_value=np.nan,
         rescale=False,
