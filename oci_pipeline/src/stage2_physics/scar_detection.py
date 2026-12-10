@@ -29,7 +29,7 @@ def _align_slope_to_10m(slope_30m: Path, ref_s2_10m: Path, out_slope_10m: Path) 
         "-ts", str(w), str(h),
         "-r", "bilinear",
         "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
-        "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE",
+        "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", "-co", "BIGTIFF=YES",
         str(slope_30m), str(out_slope_10m),
     ])
 
@@ -42,6 +42,10 @@ def _detect_year_scars(
     wc_10m: Path,
     cfg: dict,
 ) -> gpd.GeoDataFrame:
+    """
+    Windowed Sentinel-2 scar detector: computes dNDVI, dBSI, and binary scar mask
+    in 2048x2048 chunks so even statewide 10m rasters stay under ~2 GB RAM.
+    """
     min_slope = float(cfg["min_slope_deg"])
     max_dndvi = float(cfg["max_delta_ndvi"])
     min_dbsi = float(cfg["min_delta_bsi"])
@@ -58,29 +62,41 @@ def _detect_year_scars(
         px_area = abs(transform.a * transform.e)
         min_pixels = max(1, int(np.ceil(min_area / px_area)))
 
-        # Read 4 bands (B02, B04, B08, B11)
-        pre = s_pre.read().astype("float32")
-        post = s_post.read().astype("float32")
-        slp = s_slp.read(1).astype("float32")
-        wc = s_wc.read(1)
+        scar_mask = np.zeros((h, w), dtype="uint8")
+        slp_full = np.zeros((h, w), dtype="float32")
+        dndvi_full = np.zeros((h, w), dtype="float32")
+        dbsi_full = np.zeros((h, w), dtype="float32")
 
-        def calc_indices(arr):
-            b02, b04, b08, b11 = arr[0], arr[1], arr[2], arr[3]
-            eps = 1e-6
-            ndvi = (b08 - b04) / (b08 + b04 + eps)
-            bsi = ((b11 + b04) - (b08 + b02)) / ((b11 + b04) + (b08 + b02) + eps)
-            return ndvi, bsi
+        blk = 2048
+        eps = np.float32(1e-6)
+        for r0 in range(0, h, blk):
+            r1 = min(h, r0 + blk)
+            for c0 in range(0, w, blk):
+                c1 = min(w, c0 + blk)
+                win = rasterio.windows.Window(c0, r0, c1 - c0, r1 - r0)
 
-        ndvi_pre, bsi_pre = calc_indices(pre)
-        ndvi_post, bsi_post = calc_indices(post)
+                pre = s_pre.read(window=win).astype("float32")
+                post = s_post.read(window=win).astype("float32")
+                slp = s_slp.read(1, window=win).astype("float32")
+                wc = s_wc.read(1, window=win)
 
-        d_ndvi = ndvi_post - ndvi_pre
-        d_bsi = bsi_post - bsi_pre
+                ndvi_pre = (pre[2] - pre[1]) / (pre[2] + pre[1] + eps)
+                bsi_pre = ((pre[3] + pre[1]) - (pre[2] + pre[0])) / ((pre[3] + pre[1]) + (pre[2] + pre[0]) + eps)
 
-        # Exclude snow/ice (70), permanent water (80), cropland (40), built-up (50)
-        excluded_lc = np.isin(wc, [40, 50, 70, 80])
-        valid = (~np.isnan(d_ndvi)) & (~np.isnan(d_bsi)) & (~excluded_lc)
-        scar_mask = valid & (slp > min_slope) & (d_ndvi < max_dndvi) & (d_bsi > min_dbsi)
+                ndvi_post = (post[2] - post[1]) / (post[2] + post[1] + eps)
+                bsi_post = ((post[3] + post[1]) - (post[2] + post[0])) / ((post[3] + post[1]) + (post[2] + post[0]) + eps)
+
+                d_ndvi = ndvi_post - ndvi_pre
+                d_bsi = bsi_post - bsi_pre
+
+                excluded_lc = np.isin(wc, [40, 50, 70, 80])
+                valid = (~np.isnan(d_ndvi)) & (~np.isnan(d_bsi)) & (~excluded_lc)
+                m = valid & (slp > min_slope) & (d_ndvi < max_dndvi) & (d_bsi > min_dbsi)
+
+                scar_mask[r0:r1, c0:c1] = m.astype("uint8")
+                slp_full[r0:r1, c0:c1] = np.nan_to_num(slp, nan=0.0)
+                dndvi_full[r0:r1, c0:c1] = np.nan_to_num(d_ndvi, nan=0.0)
+                dbsi_full[r0:r1, c0:c1] = np.nan_to_num(d_bsi, nan=0.0)
 
         labeled, num_feat = ndimage.label(scar_mask, structure=np.ones((3, 3), dtype=int))
         if num_feat == 0:
@@ -101,10 +117,9 @@ def _detect_year_scars(
             )
 
         filtered = np.where(np.isin(labeled, keep_labels), labeled, 0).astype("int32")
-        # Vectorized per-label mean across all scar objects in O(pixels) instead of O(scars * pixels)
-        mean_slp_arr = ndimage.mean(np.nan_to_num(slp, nan=0.0), labels=filtered, index=keep_labels)
-        mean_dndvi_arr = ndimage.mean(np.nan_to_num(d_ndvi, nan=0.0), labels=filtered, index=keep_labels)
-        mean_dbsi_arr = ndimage.mean(np.nan_to_num(d_bsi, nan=0.0), labels=filtered, index=keep_labels)
+        mean_slp_arr = ndimage.mean(slp_full, labels=filtered, index=keep_labels)
+        mean_dndvi_arr = ndimage.mean(dndvi_full, labels=filtered, index=keep_labels)
+        mean_dbsi_arr = ndimage.mean(dbsi_full, labels=filtered, index=keep_labels)
         stat_map = {
             int(lbl): (float(ms), float(mdn), float(mdb))
             for lbl, ms, mdn, mdb in zip(keep_labels, mean_slp_arr, mean_dndvi_arr, mean_dbsi_arr)
@@ -151,7 +166,6 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     slope_10m = s2 / "slope_10m_utm.tif"
     _align_slope_to_10m(s2 / "slope_deg.tif", pre_files[0], slope_10m)
 
-    # Align wc_10m strictly to S2 grid if dimensions differ
     wc_10m = s1 / "hp_worldcover_10m_utm.tif"
     wc_s2_aligned = s2 / "wc_10m_s2_aligned.tif"
     with rasterio.open(pre_files[0]) as ref:
@@ -163,7 +177,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
         "-te", str(xmin), str(ymin), str(xmax), str(ymax),
         "-ts", str(w), str(h),
         "-r", "near",
-        "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE",
+        "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", "-co", "BIGTIFF=YES",
         str(wc_10m), str(wc_s2_aligned),
     ])
 

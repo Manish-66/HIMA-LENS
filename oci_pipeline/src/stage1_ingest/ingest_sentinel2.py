@@ -21,6 +21,7 @@ import pystac_client
 import rasterio
 import stackstac
 import xarray as xr
+from rasterio.features import geometry_mask
 
 from src.common.checkpoint import is_task_done, mark_task_done, retry_with_backoff
 from src.common.config import PipelineContext
@@ -43,7 +44,6 @@ def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range
         query={"eo:cloud_cover": {"lt": max_cloud}},
     )
     items = list(search.items())
-    # Group by MGRS tile (grid:code / s2:mgrs_tile) and keep cleanest scenes to keep median fast & cloud-free
     by_tile: dict[str, list] = {}
     for it in items:
         props = it.properties
@@ -60,10 +60,15 @@ def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range
 @retry_with_backoff(max_attempts=3, base_delay_s=4.0)
 def _build_seasonal_composite(
     items,
+    aoi_utm_geom,
     bounds_utm: tuple[float, float, float, float],
     res_m: float,
     out_tif: Path,
 ) -> dict:
+    """
+    Windowed streaming composite: processes 4096x4096 pixel blocks sequentially
+    so even full-state Himachal 10m composites stay under ~3 GB RAM.
+    """
     if len(items) == 0:
         raise RuntimeError(f"Zero Sentinel-2 STAC scenes matched for {out_tif.name}")
 
@@ -89,26 +94,20 @@ def _build_seasonal_composite(
         gdal_env=gdal_env,
     )
 
+    h = int(stack.sizes["y"])
+    w = int(stack.sizes["x"])
+    xmin, ymin, xmax, ymax = bounds_utm
+    transform = rasterio.transform.from_bounds(xmin, ymin, xmax, ymax, w, h)
+
+    # Mask outside HP polygon so empty bounding-box corners don't waste HTTP COG fetches
+    aoi_inside = geometry_mask([aoi_utm_geom], out_shape=(h, w), transform=transform, invert=True, all_touched=True)
+
     scl = stack.sel(band="scl")
     valid_mask = xr.zeros_like(scl, dtype=bool)
     for cls in VALID_SCL:
         valid_mask = valid_mask | (scl == cls)
 
     spectral = stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
-    median_comp = spectral.median(dim="time", skipna=True).astype("float32")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        computed = median_comp.compute()
-
-    arr = computed.to_numpy()  # shape: (4, H, W)
-    # Earth Search L2A C1 scale (DN 0-10000 -> reflectance)
-    if np.nanmax(arr) > 2.0:
-        arr = arr / 10000.0
-    arr = np.clip(arr, 0.0, 1.0).astype("float32")
-
-    h, w = arr.shape[1], arr.shape[2]
-    xmin, ymin, xmax, ymax = bounds_utm
-    transform = rasterio.transform.from_bounds(xmin, ymin, xmax, ymax, w, h)
 
     profile = {
         "driver": "GTiff",
@@ -123,12 +122,52 @@ def _build_seasonal_composite(
         "compress": "deflate",
         "BIGTIFF": "YES",
     }
-    with rasterio.open(out_tif, "w", **profile) as dst:
-        dst.write(arr)
-        dst.descriptions = ("B02_blue", "B04_red", "B08_nir", "B11_swir1")
 
-    valid_pct = float(np.mean(~np.isnan(arr[0])) * 100.0)
-    return {"scenes": len(items), "valid_pixel_pct": round(valid_pct, 2), "size_mb": round(out_tif.stat().st_size / (1024 ** 2), 2)}
+    blk = 4096
+    valid_px_count = 0
+    aoi_px_count = int(np.sum(aoi_inside))
+    total_blocks = ((h + blk - 1) // blk) * ((w + blk - 1) // blk)
+    done_blocks = 0
+
+    tmp_tif = out_tif.with_suffix(".tif.tmp")
+    with rasterio.open(tmp_tif, "w", **profile) as dst:
+        dst.descriptions = ("B02_blue", "B04_red", "B08_nir", "B11_swir1")
+        for r0 in range(0, h, blk):
+            r1 = min(h, r0 + blk)
+            for c0 in range(0, w, blk):
+                c1 = min(w, c0 + blk)
+                done_blocks += 1
+                win = rasterio.windows.Window(c0, r0, c1 - c0, r1 - r0)
+                inside_blk = aoi_inside[r0:r1, c0:c1]
+
+                if not np.any(inside_blk):
+                    empty = np.full((4, r1 - r0, c1 - c0), np.nan, dtype="float32")
+                    dst.write(empty, window=win)
+                    continue
+
+                sub = spectral.isel(y=slice(r0, r1), x=slice(c0, c1))
+                med_blk = sub.median(dim="time", skipna=True).astype("float32")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    arr = med_blk.compute().to_numpy()
+
+                if np.nanmax(arr) > 2.0:
+                    arr = arr / 10000.0
+                arr = np.clip(arr, 0.0, 1.0).astype("float32")
+                # Mask pixels outside HP polygon
+                arr[:, ~inside_blk] = np.nan
+                dst.write(arr, window=win)
+
+                valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
+                logger.info("  %s block %d/%d complete", out_tif.name, done_blocks, total_blocks)
+
+    tmp_tif.replace(out_tif)
+    valid_pct = float((valid_px_count / max(1, aoi_px_count)) * 100.0)
+    return {
+        "scenes": len(items),
+        "valid_pixel_pct": round(valid_pct, 2),
+        "size_mb": round(out_tif.stat().st_size / (1024 ** 2), 2),
+    }
 
 
 def run(ctx: PipelineContext, force: bool = False) -> dict:
@@ -138,7 +177,6 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
 
     s2_cfg = ctx.raw["data_sources"]["sentinel2"]
     years = list(s2_cfg["years"])
-    # In smoke-test mode, use most recent 2 monsoon seasons so Stage 1 completes fast while proving multi-year flow
     if ctx.mode == "test" and len(years) > 2:
         years = years[-2:]
 
@@ -154,6 +192,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     aoi_wgs = gpd.read_parquet(s1 / "aoi_boundary_wgs84.parquet").to_crs(CRS_WGS84)
     bbox_wgs = [float(x) for x in aoi_wgs.total_bounds]
     aoi_utm = aoi_wgs.to_crs(CRS_UTM43N)
+    aoi_utm_geom = aoi_utm.geometry.union_all()
     bounds_utm = tuple(float(x) for x in aoi_utm.total_bounds)
 
     stac_url = ctx.raw["data_sources"]["earth_search_stac"]
@@ -162,7 +201,6 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     res_m = float(ctx.raw["compute"].get("s2_resolution_m", 10.0))
 
     summary = {}
-    # Cap concurrent HTTP COG streams to 6 to prevent AWS S3 vsicurl connection drops
     with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 6)):
         for yr in years:
             for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
@@ -174,7 +212,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
                 dt_range = f"{yr}-{start_mmdd}/{yr}-{end_mmdd}"
                 logger.info("Querying Sentinel-2 %s (%s)...", task_key, dt_range)
                 items = _search_stac(stac_url, collection, bbox_wgs, dt_range, max_cloud)
-                meta = _build_seasonal_composite(items, bounds_utm, res_m, out_tif)
+                meta = _build_seasonal_composite(items, aoi_utm_geom, bounds_utm, res_m, out_tif)
                 summary[f"{yr}_{season}"] = meta
                 mark_task_done(ctx.checkpoints_dir, task_key, ctx.mode, {"tif": str(out_tif)}, meta)
 
