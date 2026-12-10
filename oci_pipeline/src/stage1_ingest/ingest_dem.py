@@ -80,6 +80,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
         "gdalwarp", "-overwrite",
         "-cutline", str(cutline_wgs), "-crop_to_cutline",
         "-t_srs", CRS_WGS84,
+        "-dstnodata", "-9999",
         "-r", "bilinear",
         "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
         "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", "-co", "BIGTIFF=YES",
@@ -91,6 +92,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     run_cmd([
         "gdalwarp", "-overwrite",
         "-t_srs", CRS_UTM43N,
+        "-srcnodata", "-9999", "-dstnodata", "-9999",
         "-tr", res, res, "-tap",
         "-r", "bilinear",
         "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
