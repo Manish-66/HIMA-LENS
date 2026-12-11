@@ -92,7 +92,7 @@ def sample_sys_stats() -> tuple[float, float, float, float, float, int]:
     mbps = ((r1 - r0) * 8.0) / (0.5 * 1e6)
 
     try:
-        out = subprocess.check_output(["pgrep", "-fc", r"run_stage|multiprocessing\.spawn"], text=True).strip()
+        out = subprocess.check_output(["pgrep", "-fc", r"src/stage|multiprocessing\.spawn"], text=True).strip()
         n_procs = int(out)
     except Exception:
         n_procs = 0
@@ -152,8 +152,8 @@ def build_status_message() -> str:
     f_s4 = sum(1 for t in STAGE4 if t in done) / len(STAGE4)
     f_s5 = sum(1 for t in STAGE5 if t in done) / len(STAGE5)
 
-    exp_sub = "test_mandi" if MODE == "test" else "full"
-    b_jsonl = EXPORT_ROOT / exp_sub / "hp_top5000_briefings.jsonl"
+    exp_dir = (EXPORT_ROOT / "test_mandi") if MODE == "test" else EXPORT_ROOT
+    b_jsonl = exp_dir / "hp_top5000_briefings.jsonl"
     b_target = 200 if MODE == "test" else 5000
     b_lines = 0
     if "stage6_genai" in done:
