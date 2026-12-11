@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 import warnings
+import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -211,16 +212,29 @@ def _build_seasonal_composite(
                     dst.write(empty, window=win)
                     continue
 
+                exp_shape = (4, r1 - r0, c1 - c0)
                 blk_npy = blk_cache_dir / f"blk_{done_blocks:03d}.npy"
-                if blk_npy.exists():
+                blk_z = blk_cache_dir / f"blk_{done_blocks:03d}.z"
+                loaded_arr = None
+                if blk_z.exists():
                     try:
-                        arr = np.load(blk_npy)
-                        if arr.shape == (4, r1 - r0, c1 - c0):
-                            dst.write(arr, window=win)
-                            valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
-                            continue
+                        raw = zlib.decompress(blk_z.read_bytes())
+                        arr_cand = np.frombuffer(raw, dtype="float32").reshape(exp_shape).copy()
+                        loaded_arr = arr_cand
+                    except Exception:
+                        blk_z.unlink(missing_ok=True)
+                elif blk_npy.exists():
+                    try:
+                        arr_cand = np.load(blk_npy)
+                        if arr_cand.shape == exp_shape:
+                            loaded_arr = arr_cand
                     except Exception:
                         blk_npy.unlink(missing_ok=True)
+
+                if loaded_arr is not None:
+                    dst.write(loaded_arr, window=win)
+                    valid_px_count += int(np.sum((~np.isnan(loaded_arr[0])) & inside_blk))
+                    continue
 
                 blk_xmin = x0_grid + c0 * res_m
                 blk_xmax = x0_grid + c1 * res_m
@@ -231,7 +245,7 @@ def _build_seasonal_composite(
                 blk_items = [it for it, geom in item_geoms if blk_wgs_box.intersects(geom)]
 
                 if not blk_items:
-                    empty = np.full((4, r1 - r0, c1 - c0), np.nan, dtype="float32")
+                    empty = np.full(exp_shape, np.nan, dtype="float32")
                     dst.write(empty, window=win)
                     continue
 
@@ -240,13 +254,13 @@ def _build_seasonal_composite(
                     blk_items,
                     (blk_xmin, blk_ymin, blk_xmax, blk_ymax),
                     res_m,
-                    (4, r1 - r0, c1 - c0),
+                    exp_shape,
                     gdal_env,
                     inside_blk,
                 )
-                tmp_npy = blk_npy.with_suffix(".tmp.npy")
-                np.save(tmp_npy, arr)
-                tmp_npy.replace(blk_npy)
+                tmp_z = blk_z.with_suffix(".tmp.z")
+                tmp_z.write_bytes(zlib.compress(arr.astype("float32", copy=False).tobytes(), level=1))
+                tmp_z.replace(blk_z)
                 dst.write(arr, window=win)
 
                 valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
@@ -331,8 +345,8 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
 
     summary = {}
     if ctx.mode == "full" and len(pending) > 1:
-        max_par = min(4, len(pending))
-        dask_workers = 6
+        max_par = min(7, len(pending))
+        dask_workers = 8
         logger.info("Launching %d Sentinel-2 composites in parallel (%d Dask threads each)...", max_par, dask_workers)
         payloads = [
             (yr, season, task_key, [it.to_dict() for it in items], aoi_wkb, bounds_utm, res_m, str(out_tif), dask_workers)

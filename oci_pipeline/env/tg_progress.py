@@ -120,7 +120,7 @@ def build_status_message() -> str:
         else:
             bdir = s2_dir / f".blk_s2_{tag}_10m_utm"
             if bdir.exists():
-                cnt = len(list(bdir.glob("blk_*.npy")))
+                cnt = len([p for p in bdir.glob("blk_*") if p.suffix in (".npy", ".z") and ".tmp" not in p.name])
                 s2_blk_counts[tag] = cnt
                 s2_fracs[tag] = min(0.98, cnt / float(EST_HP_S2_BLOCKS))
             else:
