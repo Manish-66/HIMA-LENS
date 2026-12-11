@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import html
 import json
 import os
 import subprocess
@@ -60,19 +61,17 @@ def load_tg_env() -> tuple[str, str]:
     return token, chat_id
 
 
-def bar(frac: float, width: int = 16) -> str:
+def bar(frac: float, width: int = 14) -> str:
     frac = max(0.0, min(1.0, frac))
     filled = int(round(frac * width))
-    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+    return ("█" * filled) + ("░" * (width - filled))
 
 
-def sample_sys_stats() -> tuple[str, str, str, int]:
-    # Disk free
+def sample_sys_stats() -> tuple[float, float, float, float, float, int]:
     st = os.statvfs("/")
     disk_free_gb = (st.f_bavail * st.f_frsize) / (1024 ** 3)
     disk_tot_gb = (st.f_blocks * st.f_frsize) / (1024 ** 3)
 
-    # RAM used
     meminfo = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         k, v = line.split(":", 1)
@@ -81,7 +80,6 @@ def sample_sys_stats() -> tuple[str, str, str, int]:
     avail_gb = meminfo.get("MemAvailable", meminfo["MemFree"]) / (1024 ** 2)
     used_gb = max(0.0, tot_gb - avail_gb)
 
-    # NIC RX Mbps (0.5s sample)
     def rx_bytes() -> int:
         for line in Path("/proc/net/dev").read_text().splitlines():
             if "ens3" in line or "eth0" in line:
@@ -93,27 +91,49 @@ def sample_sys_stats() -> tuple[str, str, str, int]:
     r1 = rx_bytes()
     mbps = ((r1 - r0) * 8.0) / (0.5 * 1e6)
 
-    # Active python worker count
     try:
         out = subprocess.check_output(["pgrep", "-fc", r"run_stage|multiprocessing\.spawn"], text=True).strip()
         n_procs = int(out)
     except Exception:
         n_procs = 0
 
-    return f"{used_gb:.1f}/{tot_gb:.1f} GB", f"{disk_free_gb:.1f}/{disk_tot_gb:.0f} GB free", f"{mbps:.0f} Mbps", n_procs
+    return used_gb, tot_gb, disk_free_gb, disk_tot_gb, mbps, n_procs
+
+
+def get_latest_activity() -> tuple[str, bool]:
+    log_dir = DATA_ROOT / "logs"
+    master_logs = sorted(log_dir.glob(f"run_all_{MODE}_*.log"), key=lambda p: p.stat().st_mtime)
+    is_complete = False
+    if master_logs:
+        m_tail = master_logs[-1].read_text(encoding="utf-8", errors="ignore").splitlines()[-10:]
+        if any(f"PIPELINE COMPLETE ({MODE})" in l for l in m_tail):
+            is_complete = True
+
+    # Pick whichever stage/master log updated most recently so block progress shows cleanly
+    candidates = [p for p in log_dir.glob("*.log") if "watchdog" not in p.name]
+    if not candidates:
+        return "", is_complete
+    newest = max(candidates, key=lambda p: p.stat().st_mtime)
+    lines = [l.strip() for l in newest.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+    for l in reversed(lines[-10:]):
+        if " | " in l:
+            parts = l.split(" | ", 3)
+            if len(parts) == 4:
+                return f"[{parts[0][11:19]} UTC] {parts[3].strip()}", is_complete
+        return l, is_complete
+    return "", is_complete
 
 
 def build_status_message() -> str:
     ckpt_dir = DATA_ROOT / "checkpoints" / MODE
     done = {p.stem for p in ckpt_dir.glob("*.done")} if ckpt_dir.exists() else set()
 
-    # Sub-task fractions
     f_s0 = 1.0 if "stage0_clean" in done else 0.0
     f_s1_open = sum(1 for t in S1_OPEN if t in done) / len(S1_OPEN)
 
     s2_dir = DATA_ROOT / "stage1" / MODE / "sentinel2"
     s2_fracs: dict[str, float] = {}
-    s2_blk_counts: dict[str, int] = {}
+    s2_active: list[tuple[str, int]] = []
     for tag in S2_COMPOSITES:
         if f"stage1_s2_{tag}" in done:
             s2_fracs[tag] = 1.0
@@ -121,7 +141,7 @@ def build_status_message() -> str:
             bdir = s2_dir / f".blk_s2_{tag}_10m_utm"
             if bdir.exists():
                 cnt = len([p for p in bdir.glob("blk_*") if p.suffix in (".npy", ".z") and ".tmp" not in p.name])
-                s2_blk_counts[tag] = cnt
+                s2_active.append((tag, cnt))
                 s2_fracs[tag] = min(0.98, cnt / float(EST_HP_S2_BLOCKS))
             else:
                 s2_fracs[tag] = 0.0
@@ -159,49 +179,41 @@ def build_status_message() -> str:
         + 0.02 * f_s7
     )
 
-    ram_s, disk_s, nic_s, n_procs = sample_sys_stats()
+    used_gb, tot_gb, disk_free_gb, disk_tot_gb, mbps, n_procs = sample_sys_stats()
     ist_now = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%d-%b %H:%M:%S IST")
-
-    logs = sorted((DATA_ROOT / "logs").glob(f"run_all_{MODE}_*.log"), key=lambda p: p.stat().st_mtime)
-    latest_line = ""
-    is_complete = False
-    if logs:
-        tail = logs[-1].read_text(encoding="utf-8", errors="ignore").splitlines()[-8:]
-        for l in reversed(tail):
-            if f"PIPELINE COMPLETE ({MODE})" in l:
-                is_complete = True
-            if l.strip() and not latest_line:
-                latest_line = l.strip()[:110]
+    latest_line, is_complete = get_latest_activity()
 
     state_tag = "COMPLETE" if is_complete else ("RUNNING" if n_procs > 0 else "RECOVERING")
     s1_s2_done = sum(1 for t in S2_COMPOSITES if f"stage1_s2_{t}" in done)
 
-    lines = [
-        f"HIMA-LENS OCI ({MODE}) | {state_tag}",
-        f"Overall: {bar(overall, 18)} {overall*100:5.1f}%",
-        f"Updated: {ist_now}",
+    rows = [
+        f"Overall  {bar(overall, 16)} {overall*100:5.1f}%",
         "",
         f"S0 Inputs     : {'DONE' if f_s0 == 1 else 'WAIT'}",
         f"S1 OpenData   : {sum(1 for t in S1_OPEN if t in done)}/{len(S1_OPEN)} DONE",
-        f"S1 Sentinel-2 : {s1_s2_done}/{len(S2_COMPOSITES)} done ({f_s1_s2*100:.0f}%)",
+        f"S1 Sentinel-2 : {bar(f_s1_s2, 10)} {s1_s2_done}/{len(S2_COMPOSITES)} ({f_s1_s2*100:2.0f}%)",
     ]
-    if s2_blk_counts:
-        for tag, cnt in sorted(s2_blk_counts.items()):
-            lines.append(f"  {tag}: {bar(cnt / EST_HP_S2_BLOCKS, 10)} {cnt}/{EST_HP_S2_BLOCKS}")
-    lines.extend([
-        f"S2 Physics    : {sum(1 for t in STAGE2 if t in done)}/{len(STAGE2)}",
-        f"S3 ML + SHAP  : {sum(1 for t in STAGE3 if t in done)}/{len(STAGE3)}",
-        f"S4 Routing    : {sum(1 for t in STAGE4 if t in done)}/{len(STAGE4)}",
-        f"S5 PMTiles    : {sum(1 for t in STAGE5 if t in done)}/{len(STAGE5)}",
-        f"S6 GenAI RAG  : {b_lines}/{b_target}",
-        f"S7 Export+DB  : {sum(1 for t in STAGE7 if t in done)}/{len(STAGE7)}",
+    for tag, cnt in s2_active:
+        pct = min(100, int(round((cnt / EST_HP_S2_BLOCKS) * 100)))
+        rows.append(f"  {tag:<9} {bar(cnt / EST_HP_S2_BLOCKS, 10)} {cnt:>2}/{EST_HP_S2_BLOCKS} ({pct:2d}%)")
+    rows.extend([
+        f"S2 Physics    : {bar(f_s2, 10)} {sum(1 for t in STAGE2 if t in done)}/{len(STAGE2)}",
+        f"S3 ML + SHAP  : {bar(f_s3, 10)} {sum(1 for t in STAGE3 if t in done)}/{len(STAGE3)}",
+        f"S4 Routing    : {bar(f_s4, 10)} {sum(1 for t in STAGE4 if t in done)}/{len(STAGE4)}",
+        f"S5 PMTiles    : {bar(f_s5, 10)} {sum(1 for t in STAGE5 if t in done)}/{len(STAGE5)}",
+        f"S6 GenAI RAG  : {bar(f_s6, 10)} {b_lines}/{b_target}",
+        f"S7 Export+DB  : {bar(f_s7, 10)} {sum(1 for t in STAGE7 if t in done)}/{len(STAGE7)}",
         "",
-        f"RAM: {ram_s} | Disk: {disk_s}",
-        f"NIC: {nic_s} | Workers: {n_procs}",
+        f"RAM : {used_gb:4.1f}/{tot_gb:.1f} GB ({used_gb/tot_gb*100:2.0f}%) | Workers: {n_procs}",
+        f"NIC : {mbps:4.0f} Mbps   | Disk: {disk_free_gb:.1f}/{disk_tot_gb:.0f} GB free",
     ])
+
+    body = "\n".join(rows)
+    header = f"<b>HIMA-LENS OCI ({html.escape(MODE)}) — {state_tag}</b>\n<i>Updated {ist_now}</i>"
+    msg = f"{header}\n<pre>{html.escape(body)}</pre>"
     if latest_line:
-        lines.append(f"Log: {latest_line}")
-    return "\n".join(lines)
+        msg += f"\n<b>Latest:</b> <code>{html.escape(latest_line)}</code>"
+    return msg
 
 
 def tg_call(token: str, method: str, params: dict) -> dict:
@@ -222,19 +234,24 @@ def main() -> None:
     msg_id = MSG_ID_FILE.read_text(encoding="utf-8").strip() if MSG_ID_FILE.exists() else ""
     if msg_id:
         try:
-            tg_call(token, "editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": text})
+            tg_call(
+                token,
+                "editMessageText",
+                {"chat_id": chat_id, "message_id": msg_id, "text": text, "parse_mode": "HTML"},
+            )
             LAST_TEXT_FILE.write_text(text, encoding="utf-8")
             return
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="ignore")
             if "message is not modified" in body.lower():
                 return
-            # Fall through to create a fresh status message if old one was deleted
+            if exc.code == 429:
+                return
 
     res = tg_call(
         token,
         "sendMessage",
-        {"chat_id": chat_id, "text": text, "disable_notification": "true"},
+        {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_notification": "true"},
     )
     new_id = (res.get("result") or {}).get("message_id")
     if new_id:

@@ -91,5 +91,5 @@ ${err_tail}"
     log_msg "Relaunched tmux session himalens-${MODE}."
   fi
 
-  sleep 30
+  sleep 10
 done
