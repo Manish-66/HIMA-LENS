@@ -6,10 +6,11 @@ REPO_DIR="${DATA_ROOT}/repo/oci_pipeline"
 MODE="${1:-full}"
 TG_ENV="${DATA_ROOT}/.telegram.env"
 WATCH_LOG="${DATA_ROOT}/logs/watchdog_${MODE}.log"
-STATE_FILE="${DATA_ROOT}/logs/.watchdog_${MODE}_seen_ckpts"
+TG_PROG_PY="${REPO_DIR}/env/tg_progress.py"
+PY_BIN="${DATA_ROOT}/venv/bin/python"
+[[ -x "${PY_BIN}" ]] || PY_BIN="$(command -v python3)"
 
 mkdir -p "${DATA_ROOT}/logs"
-touch "${STATE_FILE}"
 
 send_tg() {
   local msg="$1"
@@ -29,33 +30,15 @@ log_msg() {
 
 fast_fail_count=0
 last_fail_epoch=0
-last_heartbeat=$(date +%s)
 
-# Pre-seed existing completed checkpoints so startup does not replay historical alerts
-ckpt_dir="${DATA_ROOT}/checkpoints/${MODE}"
-if [[ -d "${ckpt_dir}" && ! -s "${STATE_FILE}" ]]; then
-  for done_f in $(ls -tr "${ckpt_dir}"/*.done 2>/dev/null || true); do
-    basename "${done_f}" .done >> "${STATE_FILE}"
-  done
-fi
-
-log_msg "Watchdog started (mode=${MODE}, repo=${REPO_DIR})."
-send_tg "HIMA-LENS watchdog active (mode=${MODE}) on himalens-oci."
+log_msg "Watchdog started with live progress bar (mode=${MODE}, repo=${REPO_DIR})."
 
 while true; do
   latest_log="$(ls -t "${DATA_ROOT}/logs/run_all_${MODE}_"*.log 2>/dev/null | head -n 1 || true)"
 
-  # 1. Notify newly completed checkpoints
-  ckpt_dir="${DATA_ROOT}/checkpoints/${MODE}"
-  if [[ -d "${ckpt_dir}" ]]; then
-    for done_f in $(ls -tr "${ckpt_dir}"/*.done 2>/dev/null || true); do
-      cname="$(basename "${done_f}" .done)"
-      if ! grep -Fxq "${cname}" "${STATE_FILE}"; then
-        echo "${cname}" >> "${STATE_FILE}"
-        log_msg "Milestone completed: ${cname}"
-        send_tg "HIMA-LENS (${MODE}): Completed ${cname}"
-      fi
-    done
+  # 1. Update single silent live progress bar message in Telegram
+  if [[ -f "${TG_PROG_PY}" ]]; then
+    "${PY_BIN}" "${TG_PROG_PY}" "${MODE}" >/dev/null 2>&1 || true
   fi
 
   # 2. Check completion banner
@@ -108,14 +91,5 @@ ${err_tail}"
     log_msg "Relaunched tmux session himalens-${MODE}."
   fi
 
-  # 4. Periodic 4-hour liveness heartbeat
-  now_epoch=$(date +%s)
-  if [[ $(( now_epoch - last_heartbeat )) -ge 14400 ]]; then
-    last_heartbeat="${now_epoch}"
-    s1_tail="$(tail -n 1 "${DATA_ROOT}/logs/stage1_ingest.log" 2>/dev/null || echo 'running')"
-    disk_line="$(df -h / | awk 'NR==2{print $4 " free"}')"
-    send_tg "HIMA-LENS (${MODE}) heartbeat OK | Disk: ${disk_line} | Latest: ${s1_tail}"
-  fi
-
-  sleep 60
+  sleep 30
 done
