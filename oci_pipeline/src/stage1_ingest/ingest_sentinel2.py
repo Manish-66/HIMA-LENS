@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import shutil
 import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 os.environ.setdefault("AWS_NO_SIGN_REQUEST", "YES")
@@ -19,8 +21,10 @@ os.environ.setdefault("VSI_CACHE_SIZE", "50000000")
 import dask.config
 import geopandas as gpd
 import numpy as np
+import pystac
 import pystac_client
 import rasterio
+import shapely
 import stackstac
 import xarray as xr
 from pyproj import Transformer
@@ -209,11 +213,14 @@ def _build_seasonal_composite(
 
                 blk_npy = blk_cache_dir / f"blk_{done_blocks:03d}.npy"
                 if blk_npy.exists():
-                    arr = np.load(blk_npy)
-                    if arr.shape == (4, r1 - r0, c1 - c0):
-                        dst.write(arr, window=win)
-                        valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
-                        continue
+                    try:
+                        arr = np.load(blk_npy)
+                        if arr.shape == (4, r1 - r0, c1 - c0):
+                            dst.write(arr, window=win)
+                            valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
+                            continue
+                    except Exception:
+                        blk_npy.unlink(missing_ok=True)
 
                 blk_xmin = x0_grid + c0 * res_m
                 blk_xmax = x0_grid + c1 * res_m
@@ -237,7 +244,9 @@ def _build_seasonal_composite(
                     gdal_env,
                     inside_blk,
                 )
-                np.save(blk_npy, arr)
+                tmp_npy = blk_npy.with_suffix(".tmp.npy")
+                np.save(tmp_npy, arr)
+                tmp_npy.replace(blk_npy)
                 dst.write(arr, window=win)
 
                 valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
@@ -258,6 +267,22 @@ def _build_seasonal_composite(
         "valid_pixel_pct": round(valid_pct, 2),
         "size_mb": round(out_tif.stat().st_size / (1024 ** 2), 2),
     }
+
+
+def _worker_composite(payload: tuple) -> tuple[int, str, str, str, dict]:
+    yr, season, task_key, item_dicts, aoi_wkb, bounds_utm, res_m, out_tif_str, dask_workers = payload
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
+    items = [pystac.Item.from_dict(d) for d in item_dicts]
+    aoi_utm_geom = shapely.from_wkb(aoi_wkb)
+    out_tif = Path(out_tif_str)
+    with dask.config.set(scheduler="threads", num_workers=dask_workers):
+        meta = _build_seasonal_composite(items, aoi_utm_geom, bounds_utm, res_m, out_tif)
+    return yr, season, task_key, out_tif_str, meta
 
 
 def run(ctx: PipelineContext, force: bool = False) -> dict:
@@ -283,6 +308,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     bbox_wgs = [float(x) for x in aoi_wgs.total_bounds]
     aoi_utm = aoi_wgs.to_crs(CRS_UTM43N)
     aoi_utm_geom = aoi_utm.geometry.union_all()
+    aoi_wkb = shapely.to_wkb(aoi_utm_geom)
     bounds_utm = tuple(float(x) for x in aoi_utm.total_bounds)
 
     stac_url = ctx.raw["data_sources"]["earth_search_stac"]
@@ -290,18 +316,38 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     max_cloud = float(s2_cfg["max_cloud_pct"])
     res_m = float(ctx.raw["compute"].get("s2_resolution_m", 10.0))
 
+    pending = []
+    for yr in years:
+        for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
+            out_tif = s2_dir / f"s2_{yr}_{season}_10m_utm.tif"
+            task_key = f"stage1_s2_{yr}_{season}"
+            if not force and is_task_done(ctx.checkpoints_dir, task_key, [out_tif]):
+                continue
+            start_mmdd, end_mmdd = s2_cfg[win_key]
+            dt_range = f"{yr}-{start_mmdd}/{yr}-{end_mmdd}"
+            logger.info("Querying Sentinel-2 %s (%s)...", task_key, dt_range)
+            items = _search_stac(stac_url, collection, bbox_wgs, dt_range, max_cloud)
+            pending.append((yr, season, task_key, items, out_tif))
+
     summary = {}
-    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 12)):
-        for yr in years:
-            for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
-                out_tif = s2_dir / f"s2_{yr}_{season}_10m_utm.tif"
-                task_key = f"stage1_s2_{yr}_{season}"
-                if not force and is_task_done(ctx.checkpoints_dir, task_key, [out_tif]):
-                    continue
-                start_mmdd, end_mmdd = s2_cfg[win_key]
-                dt_range = f"{yr}-{start_mmdd}/{yr}-{end_mmdd}"
-                logger.info("Querying Sentinel-2 %s (%s)...", task_key, dt_range)
-                items = _search_stac(stac_url, collection, bbox_wgs, dt_range, max_cloud)
+    if ctx.mode == "full" and len(pending) > 1:
+        max_par = min(4, len(pending))
+        dask_workers = 6
+        logger.info("Launching %d Sentinel-2 composites in parallel (%d Dask threads each)...", max_par, dask_workers)
+        payloads = [
+            (yr, season, task_key, [it.to_dict() for it in items], aoi_wkb, bounds_utm, res_m, str(out_tif), dask_workers)
+            for yr, season, task_key, items, out_tif in pending
+        ]
+        with ProcessPoolExecutor(max_workers=max_par, mp_context=multiprocessing.get_context("spawn")) as pool:
+            futs = [pool.submit(_worker_composite, p) for p in payloads]
+            for fut in as_completed(futs):
+                yr, season, task_key, out_tif_str, meta = fut.result()
+                summary[f"{yr}_{season}"] = meta
+                mark_task_done(ctx.checkpoints_dir, task_key, ctx.mode, {"tif": out_tif_str}, meta)
+                logger.info("Finished composite %s: %s", task_key, meta)
+    else:
+        with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 12)):
+            for yr, season, task_key, items, out_tif in pending:
                 meta = _build_seasonal_composite(items, aoi_utm_geom, bounds_utm, res_m, out_tif)
                 summary[f"{yr}_{season}"] = meta
                 mark_task_done(ctx.checkpoints_dir, task_key, ctx.mode, {"tif": str(out_tif)}, meta)
