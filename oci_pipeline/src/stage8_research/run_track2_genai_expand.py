@@ -224,7 +224,8 @@ def main() -> None:
     ap.add_argument("--target-cells", type=int, default=30000)
     ap.add_argument("--concurrency", type=int, default=10)
     ap.add_argument("--force", action="store_true")
-    print(json.dumps(run_track2(**vars(ap.parse_args())), indent=2))
+    args = ap.parse_args()
+    print(json.dumps(run_track2(target_cells=args.target_cells, max_concurrent=args.concurrency, force=args.force), indent=2))
 
 
 if __name__ == "__main__":
