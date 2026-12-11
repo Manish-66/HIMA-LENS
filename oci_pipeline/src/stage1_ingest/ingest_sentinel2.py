@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import time
 import warnings
 from pathlib import Path
 
 os.environ.setdefault("AWS_NO_SIGN_REQUEST", "YES")
 os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
-os.environ.setdefault("GDAL_HTTP_MAX_RETRY", "6")
-os.environ.setdefault("GDAL_HTTP_RETRY_DELAY", "2")
-os.environ.setdefault("GDAL_HTTP_TIMEOUT", "30")
+os.environ.setdefault("GDAL_HTTP_MAX_RETRY", "10")
+os.environ.setdefault("GDAL_HTTP_RETRY_DELAY", "3")
+os.environ.setdefault("GDAL_HTTP_TIMEOUT", "60")
 os.environ.setdefault("GDAL_HTTP_MULTIPLEX", "YES")
 os.environ.setdefault("VSI_CACHE", "TRUE")
 os.environ.setdefault("VSI_CACHE_SIZE", "50000000")
@@ -23,6 +24,7 @@ import rasterio
 import stackstac
 import xarray as xr
 from pyproj import Transformer
+from rasterio.errors import RasterioIOError
 from rasterio.features import geometry_mask
 from shapely.geometry import box as shapely_box
 from shapely.geometry import shape as shapely_shape
@@ -61,7 +63,59 @@ def _search_stac(stac_url: str, collection: str, bbox_wgs: list[float], dt_range
     return selected
 
 
-@retry_with_backoff(max_attempts=3, base_delay_s=4.0)
+def _compute_block_median(
+    blk_items,
+    blk_bounds_utm: tuple[float, float, float, float],
+    res_m: float,
+    expected_shape: tuple[int, int, int],
+    gdal_env,
+    inside_blk: np.ndarray,
+) -> np.ndarray:
+    """Compute cloud-masked temporal median for a single block with per-block retries."""
+    last_exc: Exception | None = None
+    for attempt in range(5):
+        err_as_nodata = (RasterioIOError,) if attempt == 4 else (RasterioIOError("HTTP response code: 404"),)
+        try:
+            blk_stack = stackstac.stack(
+                blk_items,
+                assets=S2_ASSETS,
+                epsg=32643,
+                resolution=res_m,
+                bounds=blk_bounds_utm,
+                snap_bounds=False,
+                chunksize=(-1, 1, 1024, 1024),
+                dtype="float32",
+                fill_value=np.float32(np.nan),
+                rescale=False,
+                gdal_env=gdal_env,
+                errors_as_nodata=err_as_nodata,
+            )
+            scl = blk_stack.sel(band="scl")
+            valid_mask = xr.zeros_like(scl, dtype=bool)
+            for cls in VALID_SCL:
+                valid_mask = valid_mask | (scl == cls)
+
+            spectral = blk_stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
+            med_blk = spectral.median(dim="time", skipna=True).astype("float32")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                arr = med_blk.compute().to_numpy()
+                if arr.shape != expected_shape:
+                    arr = arr[:, : expected_shape[1], : expected_shape[2]]
+                if np.any(~np.isnan(arr)) and np.nanmax(arr) > 2.0:
+                    arr = arr / 10000.0
+            arr = np.clip(arr, 0.0, 1.0).astype("float32")
+            arr[:, ~inside_blk] = np.nan
+            return arr
+        except Exception as exc:
+            last_exc = exc
+            delay = 4.0 * (2 ** attempt)
+            logger.warning("  Block retry %d/5 after error (%s); sleeping %.0fs...", attempt + 1, exc, delay)
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 def _build_seasonal_composite(
     items,
     aoi_utm_geom,
@@ -71,16 +125,16 @@ def _build_seasonal_composite(
 ) -> dict:
     """
     Windowed streaming composite: processes 4096x4096 pixel blocks sequentially
-    so even full-state Himachal 10m composites stay under ~3 GB RAM.
+    with per-block retry + .npy block cache so transient S3 glitches never discard work.
     """
     if len(items) == 0:
         raise RuntimeError(f"Zero Sentinel-2 STAC scenes matched for {out_tif.name}")
 
     gdal_env = stackstac.DEFAULT_GDAL_ENV.updated(
         always=dict(
-            GDAL_HTTP_MAX_RETRY="6",
-            GDAL_HTTP_RETRY_DELAY="2",
-            GDAL_HTTP_TIMEOUT="30",
+            GDAL_HTTP_MAX_RETRY="10",
+            GDAL_HTTP_RETRY_DELAY="3",
+            GDAL_HTTP_TIMEOUT="60",
             GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
             AWS_NO_SIGN_REQUEST="YES",
         )
@@ -136,6 +190,8 @@ def _build_seasonal_composite(
     done_blocks = 0
 
     tmp_tif = out_tif.with_suffix(".tif.tmp")
+    blk_cache_dir = out_tif.parent / f".blk_{out_tif.stem}"
+    blk_cache_dir.mkdir(parents=True, exist_ok=True)
     with rasterio.open(tmp_tif, "w", **profile) as dst:
         dst.descriptions = ("B02_blue", "B04_red", "B08_nir", "B11_swir1")
         for r0 in range(0, h, blk):
@@ -151,6 +207,14 @@ def _build_seasonal_composite(
                     dst.write(empty, window=win)
                     continue
 
+                blk_npy = blk_cache_dir / f"blk_{done_blocks:03d}.npy"
+                if blk_npy.exists():
+                    arr = np.load(blk_npy)
+                    if arr.shape == (4, r1 - r0, c1 - c0):
+                        dst.write(arr, window=win)
+                        valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
+                        continue
+
                 blk_xmin = x0_grid + c0 * res_m
                 blk_xmax = x0_grid + c1 * res_m
                 blk_ymax = y0_grid - r0 * res_m
@@ -165,36 +229,15 @@ def _build_seasonal_composite(
                     continue
 
                 t_blk = time.time()
-                blk_stack = stackstac.stack(
+                arr = _compute_block_median(
                     blk_items,
-                    assets=S2_ASSETS,
-                    epsg=32643,
-                    resolution=res_m,
-                    bounds=(blk_xmin, blk_ymin, blk_xmax, blk_ymax),
-                    snap_bounds=False,
-                    chunksize=(-1, 1, 1024, 1024),
-                    dtype="float32",
-                    fill_value=np.float32(np.nan),
-                    rescale=False,
-                    gdal_env=gdal_env,
+                    (blk_xmin, blk_ymin, blk_xmax, blk_ymax),
+                    res_m,
+                    (4, r1 - r0, c1 - c0),
+                    gdal_env,
+                    inside_blk,
                 )
-                scl = blk_stack.sel(band="scl")
-                valid_mask = xr.zeros_like(scl, dtype=bool)
-                for cls in VALID_SCL:
-                    valid_mask = valid_mask | (scl == cls)
-
-                spectral = blk_stack.sel(band=["blue", "red", "nir", "swir16"]).where(valid_mask)
-                med_blk = spectral.median(dim="time", skipna=True).astype("float32")
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    arr = med_blk.compute().to_numpy()
-                    if arr.shape != (4, r1 - r0, c1 - c0):
-                        arr = arr[:, : r1 - r0, : c1 - c0]
-                    if np.any(~np.isnan(arr)) and np.nanmax(arr) > 2.0:
-                        arr = arr / 10000.0
-                arr = np.clip(arr, 0.0, 1.0).astype("float32")
-                # Mask pixels outside HP polygon
-                arr[:, ~inside_blk] = np.nan
+                np.save(blk_npy, arr)
                 dst.write(arr, window=win)
 
                 valid_px_count += int(np.sum((~np.isnan(arr[0])) & inside_blk))
@@ -208,6 +251,7 @@ def _build_seasonal_composite(
                 )
 
     tmp_tif.replace(out_tif)
+    shutil.rmtree(blk_cache_dir, ignore_errors=True)
     valid_pct = float((valid_px_count / max(1, aoi_px_count)) * 100.0)
     return {
         "scenes": len(items),
@@ -247,7 +291,7 @@ def run(ctx: PipelineContext, force: bool = False) -> dict:
     res_m = float(ctx.raw["compute"].get("s2_resolution_m", 10.0))
 
     summary = {}
-    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 8)):
+    with dask.config.set(scheduler="threads", num_workers=min(ctx.max_workers, 12)):
         for yr in years:
             for season, win_key in [("pre", "pre_monsoon_window"), ("post", "post_monsoon_window")]:
                 out_tif = s2_dir / f"s2_{yr}_{season}_10m_utm.tif"
