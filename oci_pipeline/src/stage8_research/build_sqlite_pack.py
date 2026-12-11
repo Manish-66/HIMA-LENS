@@ -35,7 +35,13 @@ def build_unified_sqlite() -> dict:
     conn = sqlite3.connect(str(tmp_db))
     df.to_sql("h3_telemetry", conn, if_exists="replace", index=False)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_h3_id ON h3_telemetry (h3_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_h3_lat_lon ON h3_telemetry (lat, lon)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_h3_district_tier ON h3_telemetry (district, risk_tier)")
+
+    rag_pq = ctx.mode_export_dir / "hp_ddmp_rag_embeddings.parquet"
+    if rag_pq.exists():
+        rag_df = pd.read_parquet(rag_pq)[["doc_name", "page", "chunk_text"]]
+        rag_df.to_sql("manual_chunks", conn, if_exists="replace", index=False)
 
     # Load richest available briefings file into the same SQLite DB for 1-file app deployment
     briefing_candidates = [

@@ -30,6 +30,7 @@ from requests.adapters import HTTPAdapter
 
 import geotech_engine
 import geotech_schematic
+import h3_spatial_lookup
 from config import (
     BASE_DIR,
     COMMUNITY_REPORTS_UPLOAD_DIR,
@@ -550,7 +551,10 @@ def compute_deterministic_engineering_dossier(
         observed_failure = classification_str
         geo_lookup = HP_DISTRICT_GEOLOGY.get(district, HP_DISTRICT_GEOLOGY.get("Mandi", {}))
         elev_val = geo_lookup.get("elevation_base", 1100)
-        elevation_val = f"{elev_val:,} m AMSL"
+        elevation_val = f"{elev_val:,} m AMSL (District Baseline)"
+        spatial_intel = h3_spatial_lookup.lookup_site_telemetry(lat, lng, movement_type=movement, district=district)
+        if spatial_intel and spatial_intel.get("elev_mean_m"):
+            elevation_val = f"{spatial_intel['elev_mean_m']:,.1f} m AMSL (Copernicus DEM 30m)"
         if site_context:
             env_type = site_context.get("environment_type") or "Highway / Transport Corridor"
             impacted_assets = site_context.get("impacted_assets") or f"{site_road_name} Asset"
@@ -644,8 +648,18 @@ def compute_deterministic_engineering_dossier(
     gamma_sat_kn_m3 = round(gamma_kn_m3 + 1.2, 1)
     ucs_rock_mpa = geo_params.get("intact_rock_ucs_mpa", 35.0)
 
-    joint_orientation_str = f"Strike N25°W, Dip {calc_dip}° SW (Daylighting into Cut Face)"
-    joint_spacing_str = "0.20 m – 0.45 m (Closely Jointed to Moderately Fractured)"
+    if is_benchmark_6A9B:
+        spatial_intel = h3_spatial_lookup.lookup_site_telemetry(lat, lng, movement_type=movement, district=district)
+        if spatial_intel and spatial_intel.get("elev_mean_m"):
+            elevation_val = f"{spatial_intel['elev_mean_m']:,.1f} m AMSL (Copernicus DEM 30m)"
+        joint_orientation_str = f"Strike N25°W, Dip {calc_dip}° SW (Benchmark Surveyed)"
+        joint_spacing_str = "0.20 m – 0.45 m (Closely Jointed to Moderately Fractured)"
+    else:
+        if (visual_clues and isinstance(visual_clues, dict) and visual_clues.get("measured_strike_dip")):
+            joint_orientation_str = str(visual_clues["measured_strike_dip"])
+        else:
+            joint_orientation_str = f"Apparent Cut Face Inclination ~{calc_dip}° (Pending In-Situ Brunton Compass Strike/Dip Survey)"
+        joint_spacing_str = "Preliminary Reconnaissance Estimate (Field Scanline Discontinuity Survey Required)"
 
     # Standard drainage sizes
     rd_drain_w = "0.60 m"
@@ -1160,15 +1174,39 @@ def compute_deterministic_engineering_dossier(
         "plain_language_explanation": plain_explanation,
         "advanced_geotechnical_stabilization": advanced_stabilization,
         "bhukosh_rock_audit": bhukosh_rock_audit,
+        "spatial_intelligence": spatial_intel,
+        "provenance_audit": {
+            "telemetry_source": (
+                f"HIMA-LENS H3 Res 9 Spatial DB ({spatial_intel['h3_id']}): Copernicus DEM 30m, SHALSTAB, ISRIC SoilGrids, Sentinel-2 L2A, Spatial-CV Ensemble"
+                if spatial_intel
+                else "GSI Bhukosh + Open-Meteo / Regional District Priors (Connect hp_h3_telemetry.sqlite for site DEM/SHALSTAB)"
+            ),
+            "sizing_basis": "Preliminary IRC:SP:48 / IS:14458 Parametric Concept Sizing (Pending Total-Station & Borehole Survey Verification)",
+        },
         "epistemic_dossier": {
             "tier_1_factual_evidence": {
                 "title": "Tier 1: Factual Ground Truth & Telemetry (Objective Past Passive)",
                 "description": (
-                    f"At {site_road_name} ({loc_chainage_val}), a detachment scarp of vertical height "
-                    f"{h_mean:.2f} m (upper face {h_cut:.2f} m inclined at 66°) was surveyed. Saturated {observed_rock.lower()} colluvial mass and rock clasts "
-                    f"({exc_insitu:.1f} m³ in-situ / {exc_vol:.2f} m³ bulked calculated via Simpson's prismoidal rule at 1.25 bulking factor) "
-                    f"encroached {road_pre - road_post:.2f} m across the {road_pre:.2f} m carriageway formation. Roadside drainage was 100% obstructed under active hydrostatic surcharge. "
-                    f"Prior to failure, the cut slope was an unprotected excavation. Discontinuities dipping {calc_dip}° adversely into the slope face were measured with aperture 15–40 mm."
+                    (
+                        f"At {site_road_name} ({loc_chainage_val}), a detachment scarp of vertical height "
+                        f"{h_mean:.2f} m (upper face {h_cut:.2f} m inclined at 66°) was surveyed. Saturated {observed_rock.lower()} colluvial mass and rock clasts "
+                        f"({exc_insitu:.1f} m³ in-situ / {exc_vol:.2f} m³ bulked calculated via Simpson's prismoidal rule at 1.25 bulking factor) "
+                        f"encroached {road_pre - road_post:.2f} m across the {road_pre:.2f} m carriageway formation. Roadside drainage was 100% obstructed under active hydrostatic surcharge. "
+                        f"Prior to failure, the cut slope was an unprotected excavation. Discontinuities dipping {calc_dip}° adversely into the slope face were measured with aperture 15–40 mm."
+                    )
+                    if is_benchmark_6A9B
+                    else (
+                        f"At {site_road_name} ({loc_chainage_val}), optical reconnaissance paired with site GPS ({lat:.5f}° N, {lng:.5f}° E) "
+                        f"identified an active {classification_str.lower()} within {observed_rock.lower()} strata. "
+                        + (
+                            f"Copernicus DEM 30m records mean elevation {spatial_intel['elev_mean_m']:,.1f} m AMSL, 90th-pct slope {spatial_intel['slope_p90_deg']:.1f}°, "
+                            f"TWI {spatial_intel['twi_p90']:.2f}, and SHALSTAB critical rainfall threshold q_crit = {spatial_intel['shalstab_qcrit_mm_day']:.1f} mm/day. "
+                            if spatial_intel
+                            else ""
+                        )
+                        + f"Preliminary parametric concept estimate indicates ~{exc_vol:.1f} m³ bulked debris (~{road_pre - road_post:.2f} m carriageway encroachment), "
+                        "subject to total-station and borehole ground verification prior to execution."
+                    )
                 ),
                 "surveyed_scarp_height_m": h_mean,
                 "upper_cut_height_m": h_cut,
@@ -2073,6 +2111,13 @@ def normalize_assessment_structure(assessment: dict[str, Any] | None, report: di
             merged["telemetry"]["movement_classification"] = f"{movement} (Cruden & Varnes, 1996)"
         if "cruden_varnes_classification" not in merged["telemetry"]:
             merged["telemetry"]["cruden_varnes_classification"] = f"{movement}"
+
+    if not merged.get("spatial_intelligence"):
+        merged["spatial_intelligence"] = baseline.get("spatial_intelligence")
+    if merged.get("spatial_intelligence") and merged["spatial_intelligence"].get("elev_mean_m"):
+        merged["telemetry"]["elevation"] = f"{merged['spatial_intelligence']['elev_mean_m']:,.1f} m AMSL (Copernicus DEM 30m)"
+    if not merged.get("provenance_audit"):
+        merged["provenance_audit"] = baseline.get("provenance_audit")
 
     # 4. Remove Hallucinated / Inappropriate Items & Enforce Standard Specs
     merged["retaining_wall"] = baseline["retaining_wall"]

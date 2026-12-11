@@ -1920,6 +1920,41 @@ def admin_cancel_cap():
     supabase_db.dismiss_active_broadcast()
     return jsonify(success=True, alert=cancelled, message="CAP Cell Broadcast alert cancelled.")
 
+@app.get("/api/v1/risk/site")
+def api_v1_risk_site():
+    """Returns H3 Res 9 geospatial telemetry, SHALSTAB threshold, conformal uncertainty,
+    TreeSHAP drivers, live Open-Meteo rainfall risk, and HPPWD manual citations for (lat, lng)."""
+    try:
+        lat = float(request.args.get("lat", ""))
+        lng = float(request.args.get("lng", ""))
+    except (TypeError, ValueError):
+        return jsonify(success=False, error="INVALID_COORDS", message="Provide numeric lat and lng query parameters."), 400
+    import core.h3_spatial_lookup as h3_spatial_lookup
+    data = h3_spatial_lookup.lookup_site_telemetry(lat, lng)
+    if not data:
+        return jsonify(
+            success=False,
+            error="TELEMETRY_UNAVAILABLE",
+            message="hp_h3_telemetry.sqlite not present or coordinate outside Himachal Pradesh coverage.",
+        ), 404
+    return jsonify(success=True, telemetry=data)
+
+
+@app.get("/api/v1/risk/research-summary")
+def api_v1_research_summary():
+    """Returns Stage 8 ablation, 2023 monsoon hindcast, and EO vision metrics when bundled."""
+    for p in (
+        BASE_DIR / "data" / "research" / "research_summary.json",
+        Path("/mnt/data/export/research/research_summary.json"),
+    ):
+        if p.exists():
+            try:
+                return jsonify(success=True, summary=json.loads(p.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    return jsonify(success=False, error="NOT_FOUND", message="research_summary.json not present locally."), 404
+
+
 @app.errorhandler(FileNotFoundError)
 def missing_dataset(error):
     return jsonify(success=False, error="DATASET_NOT_FOUND", message=str(error)), 404

@@ -1672,6 +1672,57 @@
         </tr>
       </table>
 
+      {% set sp = assessment.spatial_intelligence %}
+      {% if not is_disqualified and sp %}
+      <div class="sec-bar">0B. Verified Satellite, DEM, SHALSTAB &amp; Spatial-CV Site Telemetry (H3 Cell: {{ sp.h3_id }})</div>
+      <table class="grid-table">
+        <tr>
+          <td class="col-lbl">Copernicus DEM / Slope:</td>
+          <td class="col-val font-mono"><strong>{{ sp.elev_mean_m }} m AMSL</strong> &bull; Mean {{ sp.slope_mean_deg }}&deg; / P90 {{ sp.slope_p90_deg }}&deg;</td>
+          <td class="col-lbl">Hydrology &amp; SHALSTAB:</td>
+          <td class="col-val font-mono">TWI P90 = <strong>{{ sp.twi_p90 }}</strong> &bull; q<sub>crit</sub> = <strong>{{ sp.shalstab_qcrit_mm_day }} mm/day</strong></td>
+        </tr>
+        <tr>
+          <td class="col-lbl">ISRIC SoilGrids (0–30cm):</td>
+          <td class="col-val font-mono">Clay {{ sp.soil_clay_pct }}% &bull; Sand {{ sp.soil_sand_pct }}%</td>
+          <td class="col-lbl">Sentinel-2 Scar &amp; Prox.:</td>
+          <td class="col-val font-mono">Scar Overlap: <strong>{{ (sp.s2_scar_frac * 100) | round(1) }}%</strong> &bull; Road {{ sp.dist_road_m }}m / River {{ sp.dist_river_m }}m</td>
+        </tr>
+        <tr>
+          <td class="col-lbl">Spatial-CV ML Risk:</td>
+          <td class="col-val font-mono">Tier: <strong>{{ sp.risk_tier }}</strong> &bull; 120mm: <strong>{{ (sp.risk_rain_120mm * 100) | round(1) }}%</strong> (90% Conformal CI: {{ (sp.conformal_ci90_low * 100) | round(0) }}%&ndash;{{ (sp.conformal_ci90_high * 100) | round(0) }}%)</td>
+          <td class="col-lbl">Rainfall Scenarios:</td>
+          <td class="col-val font-mono">0mm={{ (sp.risk_rain_0mm * 100) | round(0) }}% | 60mm={{ (sp.risk_rain_60mm * 100) | round(0) }}% | 200mm={{ (sp.risk_rain_200mm * 100) | round(0) }}%{% if sp.live_rain_24h_mm is not none %} &bull; <strong>Live 24h ({{ sp.live_rain_24h_mm }}mm): {{ (sp.live_risk_score * 100) | round(1) }}%</strong>{% endif %}</td>
+        </tr>
+        {% if sp.top_shap_drivers %}
+        <tr>
+          <td class="col-lbl">Top TreeSHAP Drivers:</td>
+          <td class="col-val" colspan="3">{% for drv in sp.top_shap_drivers[:3] %}<strong>{{ drv.feature }}</strong>={{ drv.value | round(2) if drv.value is number else drv.value }} (SHAP {{ '%+.3f' | format(drv.impact if drv.impact is defined else (drv.shap | default(0.0))) }}){% if not loop.last %} &nbsp;|&nbsp; {% endif %}{% endfor %}</td>
+        </tr>
+        {% endif %}
+        {% if sp.nearest_highway %}
+        <tr>
+          <td class="col-lbl">Corridor Criticality:</td>
+          <td class="col-val" colspan="3">{{ sp.nearest_highway.name or sp.nearest_highway.ref or 'Hill Corridor' }} &bull; Criticality Score: <strong>{{ '%.3f' | format(sp.nearest_highway.criticality_score or 0) }}</strong> &bull; Settlements Isolated if Cut: <strong>{{ sp.nearest_highway.isolated_settlements or 0 }}</strong></td>
+        </tr>
+        {% endif %}
+        {% if sp.oci_briefing or sp.manual_citations %}
+        <tr>
+          <td class="col-lbl">Grounded Manual Guidance:</td>
+          <td class="col-val" colspan="3">
+            {% if sp.oci_briefing %}<strong>[OCI Command-A + HPPWD RAG]:</strong> {{ sp.oci_briefing.immediate_field_action }} &bull; <em>Long-term:</em> {{ sp.oci_briefing.long_term_countermeasure }}{% endif %}
+            {% if sp.manual_citations %}<br><span style="color:#475569;font-size:7px;"><strong>Cited Manuals:</strong> {% for cit in sp.manual_citations %}{{ cit.doc_name }} (p.{{ cit.page }}){% if not loop.last %}; {% endif %}{% endfor %}</span>{% endif %}
+          </td>
+        </tr>
+        {% endif %}
+      </table>
+      {% endif %}
+      {% if not is_disqualified and assessment.provenance_audit %}
+      <div style="border: 1px solid #cbd5e1; background: #f8fafc; padding: 3px 6px; font-size: 7.2px; color: #334155; margin-bottom: 3px;">
+        <strong>Data Provenance Audit:</strong> <em>Measured Telemetry:</em> {{ assessment.provenance_audit.telemetry_source }} &nbsp;|&nbsp; <em>Structural Quantities:</em> {{ assessment.provenance_audit.sizing_basis }}
+      </div>
+      {% endif %}
+
       <!-- 1. Slope & Material Characteristics -->
       <div class="sec-bar">1. Slope &amp; Material Characteristics</div>
       <table class="grid-table">
