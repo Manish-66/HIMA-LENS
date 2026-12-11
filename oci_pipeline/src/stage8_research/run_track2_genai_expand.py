@@ -83,8 +83,9 @@ def run_track2(target_cells: int = 30000, max_concurrent: int = 10, force: bool 
     out_jsonl = ctx.mode_export_dir / f"hp_top{target_cells}_briefings.jsonl"
     out_sqlite = ctx.mode_export_dir / f"hp_top{target_cells}_briefings.sqlite"
 
-    if not force and is_task_done(ctx.checkpoints_dir, "stage8_track2_genai", [out_rag, out_jsonl, out_sqlite]):
-        logger.info("Skipping stage8_track2_genai (checkpoint valid).")
+    ckpt_key = "stage8_track2_91k" if target_cells >= 90000 else "stage8_track2_genai"
+    if not force and is_task_done(ctx.checkpoints_dir, ckpt_key, [out_rag, out_jsonl, out_sqlite]):
+        logger.info("Skipping %s (checkpoint valid).", ckpt_key)
         return {"status": "cached"}
 
     genai_client, probe_client, compartment_id, _, model_caps = _init_oci_clients(ctx, logger)
@@ -137,9 +138,10 @@ def run_track2(target_cells: int = 30000, max_concurrent: int = 10, force: bool 
     rag_mat = rag_vec.fit_transform([c["chunk_text"] for c in chunks])
     rag_index = {"chunks": chunks, "vectorizer": rag_vec, "matrix": rag_mat}
 
-    # 2. Seed from existing 5,000 briefings and expand to target_cells (all CRITICAL + road-corridor HIGH)
+    # 2. Seed from existing briefings (5k/30k) and expand to target_cells (all CRITICAL + HIGH)
     done_records: dict[str, dict] = {}
-    for src_jsonl in (old_jsonl, out_jsonl):
+    mid_jsonl = ctx.mode_export_dir / "hp_top30000_briefings.jsonl"
+    for src_jsonl in (old_jsonl, mid_jsonl, out_jsonl):
         if src_jsonl.exists() and not force:
             for line in src_jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.strip():
@@ -210,7 +212,7 @@ def run_track2(target_cells: int = 30000, max_concurrent: int = 10, force: bool 
     }
     mark_task_done(
         ctx.checkpoints_dir,
-        "stage8_track2_genai",
+        ckpt_key,
         "full",
         {"rag": str(out_rag), "jsonl": str(out_jsonl), "sqlite": str(out_sqlite)},
         metrics,
