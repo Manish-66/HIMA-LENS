@@ -74,3 +74,13 @@ src/ts/globals.d.ts
 Mandi_data/
 old_data.geojson
 *.lpkx
+
+# OCI Pipeline Binary Exports (keep locally, do not commit to Git)
+oci_exports/
+data/hp_h3_telemetry.sqlite
+data/research/*.parquet
+data/research/*.joblib
+data/research/*.npz
+data/research/*.pt
+*.pmtiles
+*.tif

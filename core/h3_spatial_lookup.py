@@ -98,12 +98,24 @@ def _search_manual_citations(conn: sqlite3.Connection, query_terms: list[str], t
     if not rows:
         return []
     terms = [t.lower() for t in query_terms if len(t) >= 3]
-    scored: list[tuple[int, dict[str, Any]]] = []
+    scored: list[tuple[float, dict[str, Any]]] = []
     for r in rows:
-        txt_l = str(r["chunk_text"]).lower()
-        hits = sum(txt_l.count(t) for t in terms)
-        if hits > 0:
-            scored.append((hits, {"doc_name": r["doc_name"], "page": int(r["page"]), "excerpt": str(r["chunk_text"])[:280].strip()}))
+        doc_name = str(r["doc_name"])
+        if doc_name.endswith(".docx") and "Data Collection Sheet" in doc_name:
+            continue
+        clean_txt = re.sub(r"\s+", " ", str(r["chunk_text"])).strip()
+        txt_l = clean_txt.lower()
+        if any(skip_w in txt_l for skip_w in ("sub-marine landslides", "tsunamis", "ocean or other water bodies")):
+            continue
+        distinct_hits = sum(1 for t in set(terms) if t in txt_l)
+        if distinct_hits > 0:
+            doc_bonus = 1.6 if "Bio-engineering" in doc_name else (1.3 if "Circular" in doc_name or "Cruden" in doc_name else 1.0)
+            scored.append(
+                (
+                    distinct_hits * doc_bonus,
+                    {"doc_name": doc_name, "page": int(r["page"]), "excerpt": clean_txt[:240]},
+                )
+            )
     scored.sort(key=lambda x: x[0], reverse=True)
     return [item for _, item in scored[:top_k]]
 
@@ -155,18 +167,18 @@ def lookup_site_telemetry(lat: float, lng: float, movement_type: str = "", distr
             except Exception:
                 pass
 
-            # Optional nearest highway corridor criticality
+            # Optional nearest highway corridor criticality (within ~8 km)
             nearest_hw = None
             try:
                 hw_row = conn.execute(
                     """
-                    SELECT name, ref, highway, criticality_score, isolated_settlements, hospital_detour_min, is_priority_nh
+                    SELECT name, ref, nh_tag, highway, criticality_score, isolated_settlements, detour_penalty_min
                     FROM highway_corridors
                     WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?
                     ORDER BY ((lat - ?) * (lat - ?) + (lon - ?) * (lon - ?)) ASC
                     LIMIT 1
                     """,
-                    (lat - 0.03, lat + 0.03, lng - 0.03, lng + 0.03, lat, lat, lng, lng),
+                    (lat - 0.08, lat + 0.08, lng - 0.08, lng + 0.08, lat, lat, lng, lng),
                 ).fetchone()
                 if hw_row:
                     nearest_hw = dict(hw_row)
@@ -174,7 +186,10 @@ def lookup_site_telemetry(lat: float, lng: float, movement_type: str = "", distr
                 pass
 
             # Engineering manual RAG citations
-            q_terms = ["landslide", "slope", "drainage", "retaining", "bio-engineering", "cut", district, movement_type]
+            q_terms = [
+                "retaining wall", "gabion", "bio-engineering", "vetiver",
+                "weep hole", "drainage", "check dam", "revetment", movement_type,
+            ]
             citations = _search_manual_citations(conn, q_terms, top_k=2)
 
         live_rain = fetch_live_24h_rainfall_mm(lat, lng)
@@ -184,6 +199,11 @@ def lookup_site_telemetry(lat: float, lng: float, movement_type: str = "", distr
             top_drivers = json.loads(cell.get("top_drivers_json") or "[]")
         except Exception:
             top_drivers = []
+
+        raw_clay = float(cell.get("soil_clay_mean") or 0.0)
+        raw_sand = float(cell.get("soil_sand_mean") or 0.0)
+        clay_pct = round(raw_clay / 10.0, 1) if raw_clay > 100.0 else round(raw_clay, 1)
+        sand_pct = round(raw_sand / 10.0, 1) if raw_sand > 100.0 else round(raw_sand, 1)
 
         return {
             "h3_id": h3_id,
@@ -197,8 +217,8 @@ def lookup_site_telemetry(lat: float, lng: float, movement_type: str = "", distr
             "dist_road_m": round(float(cell.get("dist_road_m_min") or 0.0), 1),
             "dist_nh_m": round(float(cell.get("dist_nh_m_min") or 0.0), 1),
             "dist_river_m": round(float(cell.get("dist_river_m_min") or 0.0), 1),
-            "soil_clay_pct": round(float(cell.get("soil_clay_mean") or 0.0), 1),
-            "soil_sand_pct": round(float(cell.get("soil_sand_mean") or 0.0), 1),
+            "soil_clay_pct": clay_pct,
+            "soil_sand_pct": sand_pct,
             "rain_jjas_mm": round(float(cell.get("rain_jjas_mm_mean") or 0.0), 1),
             "rain_p95_mm": round(float(cell.get("rain_p95_mm_mean") or 0.0), 1),
             "s2_scar_frac": round(float(cell.get("s2_scar_frac") or 0.0), 4),

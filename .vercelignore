@@ -18,3 +18,10 @@ scratch
 Mandi_data
 old_data.geojson
 oci_pipeline
+oci_exports
+data/hp_h3_telemetry.sqlite
+data/research/*.parquet
+data/research/*.joblib
+data/research/*.npz
+*.pmtiles
+*.tif
